@@ -752,6 +752,11 @@ class AscendDecodeGraphs:
         self.graphs = OrderedDict()
         self.replay_count = 0
 
+    def clear(self):
+        if self.graphs:
+            self.graphs.clear()
+            torch.npu.empty_cache()
+
     def _get_or_create(self, batch, capacity, device, eos_key, pad):
         key = (batch, capacity, eos_key, pad)
         plan = self.graphs.get(key)

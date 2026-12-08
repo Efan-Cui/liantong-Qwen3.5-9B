@@ -17,6 +17,7 @@ OPTIMIZATION_FLAGS = {
     'merge_lora', 'ascend_packed', 'ascend_gdn', 'ascend_causal_conv',
     'ascend_dense_mlp', 'ascend_decode_graph',
 }
+BATCH_SIZE_KEYS = {'batch_size', 'understanding_batch_size'}
 QUANT_FLAGS = {'ascend_packed', 'ascend_gdn', 'ascend_causal_conv', 'ascend_decode_graph'}
 FP_OPT_FLAGS = (QUANT_FLAGS - {'ascend_packed'}) | {'merge_lora', 'ascend_dense_mlp'}
 
@@ -83,6 +84,21 @@ def load_run(directory, expected_flags, require_full):
     return config, metrics, benchmark, len(invalid), sizes
 
 
+def percent(value, digits):
+    return 'N/A' if value is None else f'{value:.{digits}%}'
+
+
+def format_duration(seconds):
+    total = int(round(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f'{hours} 小时 {minutes} 分 {secs} 秒'
+    if minutes > 0:
+        return f'{minutes} 分 {secs} 秒'
+    return f'{secs} 秒'
+
+
 def accuracy_rows(metrics):
     rows = []
     for task, (label, keys) in TASKS.items():
@@ -102,11 +118,72 @@ def accuracy_rows(metrics):
     return rows
 
 
-def percent(value, digits):
-    return 'N/A' if value is None else f'{value:.{digits}%}'
+def summary_speed_rows(benchmarks):
+    rows = []
+    overalls = [item['overall'] for item in benchmarks]
+    specs = (
+        ('样本吞吐', 'samples_per_second', lambda v: f'{v:,.3f} 样本/秒', False),
+        ('输出吞吐', 'output_tokens_per_second', lambda v: f'{v:,.3f} tokens/秒', False),
+        ('累计推理耗时', 'seconds', lambda v: f'{v:,.2f} 秒（{format_duration(v)}）', True),
+        ('测试整轮耗时', 'wall_seconds', lambda v: f'{int(round(v)):,} 秒（{format_duration(v)}）', True),
+    )
+    for title, key, fmt, lower_is_better in specs:
+        values = [entry.get(key) for entry in overalls]
+        if all(value is None for value in values):
+            continue
+        before, after = values[0], values[-1]
+        if before and after is not None:
+            if lower_is_better:
+                ratio = (before - after) / before
+                delta = f'缩短 {ratio:.2%}' if ratio >= 0 else f'增加 {-ratio:.2%}'
+            else:
+                ratio = (after - before) / before
+                mult = after / before
+                delta = (f'提升 {ratio:.2%}，约 {mult:.2f} 倍' if ratio >= 0
+                         else f'下降 {-ratio:.2%}，约 {mult:.2f} 倍')
+        else:
+            delta = 'N/A'
+        cells = ' | '.join('N/A' if value is None else fmt(value) for value in values)
+        rows.append(f'| {title} | {cells} | {delta} |')
+    return rows
 
 
-def performance_rows(benchmarks):
+def per_task_speed_table(labels, benchmarks):
+    if len(benchmarks) == 2:
+        b_label, q_label = labels[0], labels[1]
+        lines = [
+            f'| 任务 | {b_label}吞吐 | {q_label}吞吐 | 吞吐倍率 | {b_label}累计耗时 | {q_label}累计耗时 |',
+            '|---|---:|---:|---:|---:|---:|',
+        ]
+        for task, (label, _) in TASKS.items():
+            b_stats = benchmarks[0]['tasks'][task]
+            q_stats = benchmarks[1]['tasks'][task]
+            b_sps, q_sps = b_stats['samples_per_second'], q_stats['samples_per_second']
+            mult = q_sps / b_sps if b_sps else 0.0
+            lines.append(
+                f'| {label} | {b_sps:,.3f} 样本/秒 | {q_sps:,.3f} 样本/秒 | {mult:.2f}× | '
+                f'{b_stats["seconds"]:,.2f} 秒 | {q_stats["seconds"]:,.2f} 秒 |'
+            )
+        return lines
+
+    # 3-way comparison fallback: include all groups in a compact per-task table.
+    columns = ' | '.join(f'{label}吞吐' for label in labels)
+    dur_cols = ' | '.join(f'{label}累计耗时' for label in labels)
+    align = '|---:' * len(labels)
+    lines = [
+        f'| 任务 | {columns} | 量化/基线倍率 | {dur_cols} |',
+        f'|---{align}|---:{align}|',
+    ]
+    for task, (label, _) in TASKS.items():
+        entries = [b['tasks'][task] for b in benchmarks]
+        sps_cells = ' | '.join(f'{e["samples_per_second"]:,.3f} 样本/秒' for e in entries)
+        dur_cells = ' | '.join(f'{e["seconds"]:,.2f} 秒' for e in entries)
+        mult = entries[-1]['samples_per_second'] / entries[0]['samples_per_second']
+        lines.append(f'| {label} | {sps_cells} | {mult:.2f}× | {dur_cells} |')
+    return lines
+
+
+def detailed_performance_rows(benchmarks):
     rows = []
     labels = {'overall': '全部', **{key: value[0] for key, value in TASKS.items()}}
     stats = [{'overall': item['overall'], **item['tasks']} for item in benchmarks]
@@ -155,10 +232,15 @@ def compression_rows(labels, sizes):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('run_dir', type=Path, help='Directory containing fp-unoptimized/ and quant-opt/ '
-                                                 '(or the historical quant-optimized/)')
+    parser.add_argument('run_dir', type=Path, help='Directory containing baseline (fp-unoptimized/ and/or fp-opt/) '
+                                                 'and quant-opt/ (or the historical quant-optimized/)')
     parser.add_argument('--require-full', action='store_true', help='Require every sample in the full Data5 test split')
-    parser.add_argument('--require-optimized-fp', action='store_true', help='Require an additional fp-opt/ run')
+    parser.add_argument('--require-optimized-fp', action='store_true', help='Require an fp-opt/ run')
+    parser.add_argument('--baseline', choices=('auto', 'fp-unoptimized', 'fp-opt'), default='auto',
+                        help='Select baseline run when summarizing a directory (default: auto)')
+    parser.add_argument('--allow-different-batch-size', action='store_true',
+                        help='Allow comparing runs with different batch_size / understanding_batch_size '
+                             '(e.g. per-model fastest 32G HBM batch sizes)')
     parser.add_argument('--record-weights', action='store_true', help='Record weight file sizes for a single run directory')
     args = parser.parse_args()
     root = args.run_dir
@@ -169,16 +251,32 @@ def main():
     quant_dir = root / 'quant-opt'
     if not quant_dir.is_dir():
         quant_dir = root / 'quant-optimized'
-    profiles = [(root / 'fp-unoptimized', '未优化 BF16 + LoRA', set())]
-    if args.require_optimized_fp or (root / 'fp-opt').is_dir():
-        profiles.append((root / 'fp-opt', '优化 BF16 + LoRA', FP_OPT_FLAGS))
-    profiles.append((quant_dir, '优化 AWQ + GPTQ INT4/INT8', QUANT_FLAGS))
+
+    has_fp_unopt = (root / 'fp-unoptimized').is_dir()
+    has_fp_opt = (root / 'fp-opt').is_dir()
+    profiles = []
+    if args.baseline == 'fp-opt':
+        profiles.append((root / 'fp-opt', 'BF16 + LoRA（优化）', FP_OPT_FLAGS))
+    elif args.baseline == 'fp-unoptimized' or has_fp_unopt:
+        profiles.append((root / 'fp-unoptimized', '未优化 BF16 + LoRA', set()))
+        if args.require_optimized_fp or has_fp_opt:
+            profiles.append((root / 'fp-opt', 'BF16 + LoRA（优化）', FP_OPT_FLAGS))
+    elif has_fp_opt:
+        profiles.append((root / 'fp-opt', 'BF16 + LoRA（优化）', FP_OPT_FLAGS))
+    else:
+        raise FileNotFoundError(f'No fp-unoptimized/ or fp-opt/ baseline directory found in {root}')
+    profiles.append((quant_dir, 'AWQ + GPTQ（优化量化）', QUANT_FLAGS))
+
     configs, metrics, benchmarks, invalid, sizes = zip(*(load_run(path, flags, args.require_full)
                                                        for path, _, flags in profiles))
     fp_config, fp = configs[0], metrics[0]
 
+    ignored_keys = set(OPTIMIZATION_FLAGS)
+    if args.allow_different_batch_size:
+        ignored_keys |= BATCH_SIZE_KEYS
+
     def settings(config):
-        return {key: value for key, value in config['generation'].items() if key not in OPTIMIZATION_FLAGS}
+        return {key: value for key, value in config['generation'].items() if key not in ignored_keys}
 
     protocol_keys = ('selected_data_sha256', 'selection', 'enable_thinking', 'confidence_percent', 'benchmark')
     for config, report in zip(configs[1:], metrics[1:]):
@@ -191,32 +289,55 @@ def main():
         if configs[1]['model'] != fp_config['model'] or sizes_differ:
             raise ValueError('The two BF16 runs must use the same base model and LoRA weight files')
 
-    generation = fp_config['generation']
     labels = [label for _, label, _ in profiles]
     columns = ' | '.join(labels)
     alignment = '|---:' * len(labels)
     invalid_note = '，'.join(f'{label} {count} 条' for label, count in zip(labels, invalid))
+
+    batch_pairs = {(c['generation']['batch_size'], c['generation']['understanding_batch_size']) for c in configs}
+    if len(batch_pairs) == 1:
+        bs, qa_bs = next(iter(batch_pairs))
+        batch_note = f'检测与分类 batch 为 **{bs}**，视觉问答 batch 为 **{qa_bs}**。'
+    else:
+        parts = [f'{label}（检测/分类 batch **{c["generation"]["batch_size"]}**，'
+                 f'视觉问答 batch **{c["generation"]["understanding_batch_size"]}**）'
+                 for label, c in zip(labels, configs)]
+        batch_note = '各组按目标显存独立取最优批量：' + '；'.join(parts) + '。'
+
+    total_samples = fp['selected_samples']
+    heading = ('# Data5 全量部署对比' if fp_config['selection']['limit'] == 0
+               else f'# Data5 {total_samples:,} 条固定子集部署对比')
+
     lines = [
-        '# Data5 全量部署对比' if fp_config['selection']['limit'] == 0 else '# Data5 子集部署对比', '',
-        f'同一套 Data5 `test` 样本共 **{fp["selected_samples"]:,} 条**。检测与分类 batch 为 '
-        f'**{generation["batch_size"]}**，视觉问答 batch 为 **{generation["understanding_batch_size"]}**。', '',
+        heading, '',
+        f'同一套 Data5 `test` 样本共 **{total_samples:,} 条**'
+        f'（检测 {fp["tasks"]["detection"]["overall"]["samples"]:,} 条、'
+        f'分类 {fp["tasks"]["classification"]["overall"]["samples"]:,} 条、'
+        f'视觉问答 {fp["tasks"]["understanding"]["overall"]["samples"]:,} 条）。'
+        f'{batch_note}', '',
         f'样本指纹 `{fp["selected_data_sha256"]}`。', '',
-        '## 精度', '',
-        f'| 任务 | 范围 | 样本数 | 指标 | {columns} | 量化相对精度损失 |',
+        '## 精度对比', '',
+        f'| 任务 | 范围 | 样本数 | 指标 | {columns} | 相对精度损失 |',
         f'|---|---|---:|---{alignment}|---:|',
         *accuracy_rows(metrics), '',
-        '相对精度损失为 `(BF16 分数 − 量化分数) ÷ BF16 分数`。负值表示量化组得分更高。'
+        '相对精度损失为 `(BF16 分数 − 量化分数) ÷ BF16 分数`。负值表示量化组在该项得分更高。'
         f'各组无效预测为 {invalid_note}，按原评测口径计入。', '',
+        '## 推理速度对比', '',
+        f'| 推理指标 | {columns} | 提升或缩短 |',
+        f'|---{alignment}|---|',
+        *summary_speed_rows(benchmarks), '',
+        '累计推理耗时是各任务预热后推理批次耗时之和，整轮耗时另包含模型加载、预热、评分及结果处理。', '',
+        *per_task_speed_table(labels, benchmarks), '',
         '## 部署权重压缩率', '',
         '| 模型 | 基座（字节） | LoRA（字节） | 合计（字节） | 合计（GiB） | 权重压缩率 | 压缩倍数 |',
         '|---|---:|---:|---:|---:|---:|---:|',
         *compression_rows(labels, sizes), '',
-        '权重压缩率按 `1 − 该组权重字节数 ÷ 未优化 BF16 权重字节数` 计算，压缩倍数为其原权重与该组权重的体积比。'
-        '统计基座 shard 和 LoRA 权重文件。两组 BF16 共用同一检查点，优化 BF16 的 LoRA 合并在内存中执行。', '',
-        '## 推理性能', '',
+        '权重压缩率按 `1 − 该组权重字节数 ÷ BF16 权重字节数` 计算，压缩倍数为其原权重与该组权重的体积比。'
+        '统计基座 shard 和 LoRA 权重文件。优化 BF16 的 LoRA 合并在内存中执行。', '',
+        '## 分任务详细性能指标', '',
         f'| 任务 | 样本数 | 指标 | {columns} | 量化相对改善幅度 |',
         f'|---|---:|---{alignment}|---:|',
-        *performance_rows(benchmarks), '',
+        *detailed_performance_rows(benchmarks), '',
         '吞吐按相对增幅报告，耗时按相对降幅报告。每项任务先预热一批。累计推理耗时覆盖输入预处理、生成、'
         '输出解码和设备同步。模型加载、预热、结果文件写入和评分在这项计时之外。', '',
         ' · '.join(f'[{label} 原始精度]({path.name}/metrics.json) · [{label} 原始计时]({path.name}/benchmark.json)'

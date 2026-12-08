@@ -535,6 +535,10 @@ def main():
                     elapsed = time.perf_counter()-started
                     print(f'[rank {rank}] {completed}/{len(assigned)} generated; '
                           f'{generated_count/elapsed:.3f} samples/s; {output_tokens/elapsed:.1f} output tokens/s', flush=True)
+            if decode_graphs is not None:
+                decode_graphs.clear()
+            elif device.startswith('npu:'):
+                torch.npu.empty_cache()
     if args.benchmark:
         overall = {key: sum(stats[key] for stats in benchmark.values()) for key in ('seconds', 'samples', 'output_tokens')}
         report = {'overall': overall, 'tasks': benchmark}
