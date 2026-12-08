@@ -1,0 +1,8 @@
+-r requirements-eval.txt
+ms-swift==4.5.3
+qwen-vl-utils>=0.0.14,<0.1
+decord>=0.6.0
+# CUDA-compatible torch/torchvision must be installed first, on the Linux server.
+# Default: SDPA, plain single-GPU/DDP. DeepSpeed and FlashAttention are optional.
+# For Qwen3.5 Gated DeltaNet performance, install matching flash-linear-attention
+# and causal-conv1d on the server if desired; verify CUDA/PyTorch compatibility.

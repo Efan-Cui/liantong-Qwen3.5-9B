@@ -1,0 +1,29 @@
+# Target: Linux x86_64 + NVIDIA GPU, Qwen3.5 LoRA training and mAP/ACC evaluation.
+# CUDA 12.8 is the chosen wheel runtime; the server driver must support it.
+# Run from the project root: conda env create -f environment.yml
+# This is an environment specification, not a fully resolved transitive lockfile.
+name: qwen
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - pip:
+      # Ordinary Python packages use the domestic mirror; CUDA wheels use PyTorch.
+      - --index-url https://mirrors.aliyun.com/pypi/simple/
+      - --trusted-host mirrors.aliyun.com
+      - --extra-index-url https://download.pytorch.org/whl/cu128
+      - torch==2.10.0+cu128
+      - torchvision==0.25.0+cu128
+      # Keep aligned with requirements-eval.txt and requirements-train.txt.
+      - transformers==5.16.0
+      - accelerate==1.14.0
+      - peft==0.20.0
+      - ms-swift==4.5.3
+      - qwen-vl-utils>=0.0.14,<0.1
+      - decord>=0.6.0
+      - Pillow>=10.0,<13
+      - numpy>=1.26,<3
+      - pycocotools>=2.0.10,<3
+# Default code uses SDPA and plain single-GPU/DDP. DeepSpeed, flash-attn,
+# flash-linear-attention and causal-conv1d are optional, CUDA-specific additions.

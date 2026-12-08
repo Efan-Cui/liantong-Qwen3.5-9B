@@ -1,0 +1,35 @@
+{
+  "seed": 20260918,
+  "validation_fraction": 0.1,
+  "image_mode": "hardlink",
+  "detection_label_aliases": {
+    "Ambulance": "ambulance", "Bus": "bus", "Car": "car",
+    "Motorcycle": "motorcycle", "Truck": "truck", "motorbike": "motorcycle"
+  },
+  "datasets": [
+    {"name": "ACDC", "format": "acdc", "path": "ACDC"},
+    {"name": "chef1", "format": "roboflow_coco", "path": "chef1"},
+    {"name": "DAWN", "format": "voc", "path": "DAWN", "voc_origin": 1},
+    {"name": "Face_Mask_Detection", "format": "voc", "path": "Face Mask Detection", "voc_origin": 1},
+    {"name": "ODinW-13", "format": "odinw_full", "path": "ODinW-13/odinw_35",
+     "subsets": {
+       "AerialMaritimeDrone": "AerialMaritimeDrone/large",
+       "Aquarium": "Aquarium/Aquarium Combined.v2-raw-1024.coco",
+       "CottontailRabbits": "CottontailRabbits",
+       "EgoHands": "EgoHands/generic",
+       "NorthAmericaMushrooms": "NorthAmericaMushrooms/North American Mushrooms.v1-416x416.coco",
+       "Packages": "Packages/Raw",
+       "PascalVOC": "PascalVOC",
+       "pistols": "pistols/export",
+       "pothole": "pothole",
+       "Raccoon": "Raccoon/Raccoon.v2-raw.coco",
+       "ShellfishOpenImages": "ShellfishOpenImages/raw",
+       "thermalDogsAndPeople": "thermalDogsAndPeople",
+       "VehiclesOpenImages": "VehiclesOpenImages/416x416"
+     }},
+    {"name": "SHWD", "format": "voc_split", "path": "SHWD", "voc_origin": 1,
+     "label_map": {"hat": "safety_helmet", "person": "head_without_helmet"}},
+    {"name": "SAFIRE_83K", "format": "safire", "path": "SAFIRE_83K"},
+    {"name": "STURM-FLOODDEPTH", "format": "sturm", "path": "STURM-FLOODDEPTH"}
+  ]
+}

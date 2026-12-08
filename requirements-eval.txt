@@ -1,0 +1,8 @@
+# Install CUDA-compatible torch/torchvision separately (see README).
+# Qwen3.5 needs Transformers 5.x; these pins fit MS-SWIFT 4.5.3 package bounds.
+transformers==5.16.0
+accelerate==1.14.0
+peft==0.20.0
+Pillow>=10.0,<13
+numpy>=1.26,<3
+pycocotools>=2.0.10,<3

@@ -1,0 +1,146 @@
+{
+  "detection": {
+    "ACDC": [
+      "bicycle",
+      "bus",
+      "car",
+      "motorcycle",
+      "person",
+      "rider",
+      "train",
+      "truck"
+    ],
+    "chef1": [
+      "clothes",
+      "correct mask",
+      "hat",
+      "person"
+    ],
+    "DAWN": [
+      "bicycle",
+      "bus",
+      "car",
+      "motorcycle",
+      "person",
+      "train",
+      "truck"
+    ],
+    "Face_Mask_Detection": [
+      "mask_weared_incorrect",
+      "with_mask",
+      "without_mask"
+    ],
+    "ODinW-13/AerialMaritimeDrone": [
+      "boat",
+      "car",
+      "dock",
+      "jetski",
+      "lift"
+    ],
+    "ODinW-13/Aquarium": [
+      "fish",
+      "jellyfish",
+      "penguin",
+      "puffin",
+      "shark",
+      "starfish",
+      "stingray"
+    ],
+    "ODinW-13/CottontailRabbits": [
+      "Cottontail-Rabbit"
+    ],
+    "ODinW-13/EgoHands": [
+      "hand"
+    ],
+    "ODinW-13/NorthAmericaMushrooms": [
+      "CoW",
+      "chanterelle"
+    ],
+    "ODinW-13/Packages": [
+      "package"
+    ],
+    "ODinW-13/PascalVOC": [
+      "aeroplane",
+      "bicycle",
+      "bird",
+      "boat",
+      "bottle",
+      "bus",
+      "car",
+      "cat",
+      "chair",
+      "cow",
+      "diningtable",
+      "dog",
+      "horse",
+      "motorcycle",
+      "person",
+      "pottedplant",
+      "sheep",
+      "sofa",
+      "train",
+      "tvmonitor"
+    ],
+    "ODinW-13/pistols": [
+      "pistol"
+    ],
+    "ODinW-13/pothole": [
+      "pothole"
+    ],
+    "ODinW-13/Raccoon": [
+      "raccoon"
+    ],
+    "ODinW-13/ShellfishOpenImages": [
+      "Crab",
+      "Lobster",
+      "Shrimp"
+    ],
+    "ODinW-13/thermalDogsAndPeople": [
+      "dog",
+      "person"
+    ],
+    "ODinW-13/VehiclesOpenImages": [
+      "ambulance",
+      "bus",
+      "car",
+      "motorcycle",
+      "truck"
+    ],
+    "SHWD": [
+      "dog",
+      "head_without_helmet",
+      "safety_helmet"
+    ]
+  },
+  "classification": {
+    "SAFIRE_83K": [
+      "Aerospace_Operation",
+      "Barbecue",
+      "Campfire_Bonfire",
+      "Candle",
+      "Explosion",
+      "Firework",
+      "Flare_Stack",
+      "Forest_Scene",
+      "Gas_Stove",
+      "Incense",
+      "Metal_Forging",
+      "Meteor",
+      "Open_Grassland",
+      "Residential_Fire",
+      "Sky_Lantern_Hot_Balloon",
+      "Smoking",
+      "Torch",
+      "Vehicle_Fire",
+      "Volcano",
+      "Waste_Disposal_Scene"
+    ],
+    "STURM-FLOODDEPTH": [
+      "Level0",
+      "Level1",
+      "Level2",
+      "Level3",
+      "Level4"
+    ]
+  }
+}
