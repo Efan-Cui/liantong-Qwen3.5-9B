@@ -50,7 +50,7 @@ fi
 common=(
     --allow-base-model-path-change --data-root "${DATA5_ROOT:-/data/quant/data/data_new_5}"
     --task all --split test --prompt-version categories --limit "$limit"
-    --batch-size 10 --understanding-batch-size 2
+    --batch-size "${ASCEND_BATCH_SIZE:-48}" --understanding-batch-size "${ASCEND_UNDERSTANDING_BATCH_SIZE:-16}"
     --device "${ASCEND_EVAL_DEVICE:-npu:0}" --dtype bfloat16 --attention sdpa --no-enable-thinking
     --detection-max-new-tokens "$detection_tokens" --benchmark --execute
 )

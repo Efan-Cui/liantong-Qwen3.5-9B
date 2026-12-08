@@ -1,6 +1,6 @@
 """Native Ascend inference for the project's symmetric packed Qwen3.5 checkpoints."""
 
-from collections import Counter
+from collections import Counter, OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
@@ -56,8 +56,8 @@ class AscendQuantLinear(nn.Module):
         self.register_buffer('lora_b', None)
         if lora is not None:
             a, b, scale = lora
-            self.lora_a = a.to(device=device, dtype=torch.bfloat16)
-            self.lora_b = (b.float() * scale).to(device=device, dtype=torch.bfloat16)
+            self.lora_a = a.to(device=device, dtype=torch.bfloat16).contiguous()
+            self.lora_b = (b.float() * scale).to(device=device, dtype=torch.bfloat16).contiguous()
 
     def forward(self, inputs):
         # The last-token slice of batched prefill has a gap between rows.
@@ -71,7 +71,7 @@ class AscendQuantLinear(nn.Module):
                 for weight, scale in zip(self.weights, self.scales)
             ], dim=-1)
         if self.lora_a is not None:
-            output.add_(F.linear(flat, self.lora_a) @ self.lora_b.T)
+            output.add_(F.linear(F.linear(flat, self.lora_a), self.lora_b))
         return output.reshape(*inputs.shape[:-1], self.out_features)
 
 
@@ -88,15 +88,15 @@ class AscendFusedQuantLinear(nn.Module):
         self.register_buffer('lora_a', None)
         self.register_buffer('lora_b', None)
         if projections[0].lora_a is not None:
-            self.lora_a = torch.cat([proj.lora_a for proj in projections])
-            self.lora_b = torch.block_diag(*(proj.lora_b for proj in projections)).T
+            self.lora_a = torch.cat([proj.lora_a for proj in projections]).contiguous()
+            self.lora_b = torch.block_diag(*(proj.lora_b for proj in projections)).contiguous()
 
     def forward_raw(self, inputs):
         flat = inputs.reshape(-1, self.in_features).contiguous()
         projected = torch_npu.npu_weight_quant_batchmatmul(
             flat, self.weight, self.scale, antiquant_group_size=self.group_size)
         if self.lora_a is not None:
-            projected.add_(F.linear(flat, self.lora_a) @ self.lora_b)
+            projected.add_(F.linear(F.linear(flat, self.lora_a), self.lora_b))
         return projected.reshape(*inputs.shape[:-1], projected.shape[-1])
 
     def forward(self, inputs):
@@ -202,9 +202,13 @@ class AscendDenseMLP(nn.Module):
         super().__init__()
         self.register_buffer('gate_up', torch.cat((module.gate_proj.weight, module.up_proj.weight)))
         self.down_proj = module.down_proj
+        self.use_npu_swiglu = hasattr(torch_npu, 'npu_swiglu')
 
     def forward(self, inputs):
-        gate, up = F.linear(inputs, self.gate_up).chunk(2, dim=-1)
+        projected = F.linear(inputs, self.gate_up)
+        if self.use_npu_swiglu:
+            return self.down_proj(torch_npu.npu_swiglu(projected, dim=-1))
+        gate, up = projected.chunk(2, dim=-1)
         return self.down_proj(F.silu(gate) * up)
 
 
@@ -254,9 +258,14 @@ class AscendRMSNorm(nn.Module):
     def __init__(self, module):
         super().__init__()
         self.eps = module.eps
+        self.use_gemma = (hasattr(torch_npu, 'npu_gemma_rms_norm')
+                          and module.weight.dtype == torch.bfloat16)
+        self.register_buffer('weight', module.weight.detach().contiguous())
         self.register_buffer('gamma', module.weight.float() + 1.0)
 
     def forward(self, inputs):
+        if self.use_gemma and inputs.dtype == self.weight.dtype:
+            return torch_npu.npu_gemma_rms_norm(inputs, self.weight, epsilon=self.eps)[0]
         normalized, _ = torch_npu.npu_rms_norm(inputs.float(), self.gamma, epsilon=self.eps)
         return normalized.to(inputs.dtype)
 
@@ -294,6 +303,55 @@ def fuse_packed_norms(model):
         elif (isinstance(module, Qwen3_5RMSNormGated) and module.activation == 'silu'
               and module.weight.dtype == torch.bfloat16 and module.weight.numel() == 128):
             model.set_submodule(name, AscendGatedRMSNorm(module) if has_triton else AscendNativeGatedRMSNorm(module))
+
+
+def install_ascend_vision_optimizations(model):
+    """Replace per-image vision SDPA loops and FP32 RoPE with native TND fusion attention and npu_rotary_mul."""
+    if not (hasattr(torch_npu, 'npu_fusion_attention') and hasattr(torch_npu, 'npu_rotary_mul')):
+        return 0
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionAttention
+
+    count = 0
+    for module in model.modules():
+        if not isinstance(module, Qwen3_5VisionAttention):
+            continue
+        original_forward = module.forward
+
+        def make_forward(mod, orig):
+            @wraps(orig)
+            def fast_vision_forward(hidden_states, cu_seqlens, position_embeddings=None, max_seqlen=None, **kwargs):
+                if hidden_states.dtype not in (torch.bfloat16, torch.float16) or position_embeddings is None:
+                    return orig(hidden_states, cu_seqlens, position_embeddings=position_embeddings,
+                                max_seqlen=max_seqlen, **kwargs)
+                seq_length = hidden_states.shape[0]
+                q, k, v = (
+                    mod.qkv(hidden_states).reshape(seq_length, 3, mod.num_heads, -1)
+                    .permute(1, 0, 2, 3).unbind(0)
+                )
+                cos, sin = position_embeddings
+                cos4 = cos.to(q.dtype).unsqueeze(0).unsqueeze(2)
+                sin4 = sin.to(q.dtype).unsqueeze(0).unsqueeze(2)
+                q = torch_npu.npu_rotary_mul(q.unsqueeze(0), cos4, sin4).squeeze(0)
+                k = torch_npu.npu_rotary_mul(k.unsqueeze(0), cos4, sin4).squeeze(0)
+                cu = cu_seqlens[1:].tolist()
+                attn_output = torch_npu.npu_fusion_attention(
+                    q, k, v.contiguous(),
+                    head_num=mod.num_heads,
+                    input_layout='TND',
+                    scale=mod.scaling,
+                    actual_seq_qlen=cu,
+                    actual_seq_kvlen=cu,
+                    sparse_mode=0,
+                )[0]
+                return mod.proj(attn_output.reshape(seq_length, -1).contiguous())
+
+            return fast_vision_forward
+
+        module.forward = make_forward(module, original_forward)
+        count += 1
+    if count:
+        print(f'Ascend TND vision attention + npu_rotary_mul layers: {count}', flush=True)
+    return count
 
 
 @torch.inference_mode()
@@ -416,16 +474,25 @@ def _invert_unit_lower_triangular_block(matrix):
 def npu_gdn_kernels(fast_recurrent=False):
     """Use CANN's fused Gated DeltaNet when available, else pure-NPU block-inverse + matmul GDN."""
     from transformers.models.qwen3_5 import modeling_qwen3_5 as qwen
+    from transformers.cache_utils import LinearAttentionLayer
 
     if hasattr(torch_npu, 'npu_chunk_gated_delta_rule'):
-        if fast_recurrent:
+        has_triton = importlib.util.find_spec('triton') is not None
+        use_fast_recurrent = bool(fast_recurrent and has_triton)
+        if use_fast_recurrent:
             from ascend_gdn import decode_delta_rule
 
         sequence_lengths = {}
+        orig_update_recurrent = LinearAttentionLayer.update_recurrent_state
+
+        def fast_update_recurrent(self, recurrent_states, state_idx=0, **kwargs):
+            if self.is_recurrent_states_initialized[state_idx] and self.recurrent_states[state_idx] is recurrent_states:
+                return self.recurrent_states[state_idx]
+            return orig_update_recurrent(self, recurrent_states, state_idx=state_idx, **kwargs)
 
         def fused_delta_rule(query, key, value, g, beta, initial_state=None, output_final_state=False,
                              use_qk_l2norm_in_kernel=False, **kwargs):
-            if (fast_recurrent and value.shape[1] == 1 and initial_state is not None and output_final_state
+            if (use_fast_recurrent and value.shape[1] == 1 and initial_state is not None and output_final_state
                     and key.shape[-1] == value.shape[-1] == 128 and use_qk_l2norm_in_kernel
                     and value.dtype == initial_state.dtype == torch.bfloat16):
                 return decode_delta_rule(query, key, value, g, beta, initial_state)
@@ -446,10 +513,11 @@ def npu_gdn_kernels(fast_recurrent=False):
                 beta=beta.flatten(0, 1).contiguous(),
                 initial_state=state, actual_seq_lengths=sequence_lengths[length_key],
                 scale=key.shape[-1] ** -0.5, g=g.flatten(0, 1).contiguous())
-            return result.reshape_as(value), state.transpose(-1, -2) if output_final_state else None
+            return result.reshape_as(value), state.transpose(-1, -2).contiguous() if output_final_state else None
 
         with (patch.object(qwen, 'torch_chunk_gated_delta_rule', fused_delta_rule),
-              patch.object(qwen, 'torch_recurrent_gated_delta_rule', fused_delta_rule)):
+              patch.object(qwen, 'torch_recurrent_gated_delta_rule', fused_delta_rule),
+              patch.object(LinearAttentionLayer, 'update_recurrent_state', fast_update_recurrent)):
             yield
         return
 
@@ -594,11 +662,18 @@ def npu_causal_conv_kernels():
             yield
         return
 
-    # Pure-NPU decode update without Conv2D aclop (NPUGraph-capturable on CANN 8.2.RC1).
+    # Pure-NPU decode update without Conv2D aclop (NPUGraph-capturable).
+    fp32_weights = {}
+
     def decode_no_conv2d(hidden_states, conv_state, weight, bias=None, activation=None):
+        w_key = weight.data_ptr()
+        w_fp32 = fp32_weights.get(w_key)
+        if w_fp32 is None:
+            w_fp32 = weight.detach().float().contiguous()
+            fp32_weights[w_key] = w_fp32
         window = torch.cat((conv_state[..., 1:], hidden_states), dim=-1)
         conv_state.copy_(window)
-        result = (window.float() * weight.float()).sum(-1, keepdim=True)
+        result = (window.float() * w_fp32).sum(-1, keepdim=True)
         if bias is not None:
             result = result + bias.reshape(1, -1, 1)
         result = result.to(hidden_states.dtype)
@@ -608,34 +683,137 @@ def npu_causal_conv_kernels():
         yield
 
 
-class AscendDecodeGraphs:
-    """Capture a fixed-shape decode step per batch size and cache capacity."""
+def _install_fast_static_cache_update():
+    if not hasattr(torch_npu, 'scatter_update_'):
+        return
+    from transformers.cache_utils import StaticLayer
 
-    def __init__(self, model, causal_conv=False):
+    if getattr(StaticLayer.update, '_ascend_scatter_patched', False):
+        return
+    orig_update = StaticLayer.update
+
+    def fast_static_update(self, key_states, value_states, *args, **kwargs):
+        if self.is_initialized and key_states.shape[-2] == 1 and key_states.device.type == 'npu':
+            indices = self.cumulative_length.reshape(1).expand(key_states.shape[0]).contiguous()
+            torch_npu.scatter_update_(self.keys, indices, key_states, axis=2)
+            torch_npu.scatter_update_(self.values, indices, value_states, axis=2)
+            self.cumulative_length.add_(1)
+            return self.keys, self.values
+        return orig_update(self, key_states, value_states, *args, **kwargs)
+
+    fast_static_update._ascend_scatter_patched = True
+    StaticLayer.update = fast_static_update
+
+
+def _register_ascend_fia_attention():
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+    if 'ascend_fia_decode' in ALL_ATTENTION_FUNCTIONS:
+        return
+
+    def ascend_fia_decode_attention(module, query, key, value, attention_mask, dropout=0.0, scaling=None, **kwargs):
+        attn_output = torch_npu.npu_fused_infer_attention_score(
+            query, key, value,
+            num_heads=query.shape[1],
+            num_key_value_heads=key.shape[1],
+            input_layout='BNSD',
+            scale=scaling,
+            atten_mask=attention_mask,
+            sparse_mode=0,
+        )[0]
+        return attn_output.transpose(1, 2).contiguous(), None
+
+    ALL_ATTENTION_FUNCTIONS.register('ascend_fia_decode', ascend_fia_decode_attention)
+
+
+def _round_capacity(needed):
+    if needed <= 2048:
+        return ((needed + 511) // 512) * 512
+    return ((needed + 1023) // 1024) * 1024
+
+
+class AscendDecodeGraphs:
+    """Capture fixed-shape decode steps with two-tier KV capacity, native FIA GQA, and LRU caching."""
+
+    def __init__(self, model, causal_conv=False, max_cached_graphs=8, tier1_gen_budget=512):
         self.model = model
         self.has_fla_conv = importlib.util.find_spec('fla_npu') is not None
         self.causal_conv = bool(causal_conv and self.has_fla_conv)
         self.eager_decode_attn = not hasattr(torch_npu, 'npu_chunk_gated_delta_rule')
+        self.fia_decode_attn = (not self.eager_decode_attn
+                                and hasattr(torch_npu, 'npu_fused_infer_attention_score'))
+        if self.fia_decode_attn:
+            _register_ascend_fia_attention()
+            _install_fast_static_cache_update()
         if self.eager_decode_attn:
             torch.npu.config.allow_internal_format = False
-        self.graphs = {}
+        self.max_cached_graphs = max_cached_graphs
+        self.tier1_gen_budget = tier1_gen_budget
+        self.graphs = OrderedDict()
         self.replay_count = 0
+
+    def _get_or_create(self, batch, capacity, device, eos_key, pad):
+        key = (batch, capacity, eos_key, pad)
+        plan = self.graphs.get(key)
+        if plan is not None:
+            self.graphs.move_to_end(key)
+            return plan, False
+        if len(self.graphs) >= self.max_cached_graphs:
+            while len(self.graphs) >= self.max_cached_graphs:
+                self.graphs.popitem(last=False)
+            torch.npu.empty_cache()
+        plan = DecodeGraph(
+            self.model, batch, capacity, device, eos_key, pad,
+            eager_decode_attn=self.eager_decode_attn,
+            fia_decode_attn=self.fia_decode_attn,
+        )
+        self.graphs[key] = plan
+        return plan, True
+
+    def _migrate_plan(self, src, batch, full_capacity, device, eos_key, pad, prompt_length, generated):
+        dst, _ = self._get_or_create(batch, full_capacity, device, eos_key, pad)
+        cur_pos = prompt_length + generated - 1
+        for src_layer, dst_layer in zip(src.cache.layers, dst.cache.layers):
+            if hasattr(src_layer, 'cumulative_length'):
+                if not dst_layer.is_initialized:
+                    dst_layer.lazy_initialization(src_layer.keys, src_layer.values)
+                dst_layer.keys[:, :, :cur_pos, :].copy_(src_layer.keys[:, :, :cur_pos, :])
+                dst_layer.values[:, :, :cur_pos, :].copy_(src_layer.values[:, :, :cur_pos, :])
+                dst_layer.cumulative_length.copy_(src_layer.cumulative_length)
+            else:
+                src_conv = src_layer.conv_states[0]
+                if not dst_layer.is_conv_states_initialized[0]:
+                    dst_layer.lazy_initialization(conv_states=src_conv, state_idx=0)
+                dst_layer.conv_states[0].copy_(src_conv)
+                dst_layer.conv_kernel_size[0] = src_layer.conv_kernel_size[0]
+                src_rec = src_layer.recurrent_states[0]
+                if not dst_layer.is_recurrent_states_initialized[0]:
+                    dst_layer.lazy_initialization(recurrent_states=src_rec, state_idx=0)
+                dst_layer.recurrent_states[0].copy_(src_rec)
+                dst_layer.has_previous_state[0] = True
+        dst.valid[:, :cur_pos].copy_(src.valid[:, :cur_pos])
+        dst.valid[:, cur_pos:].fill_(True)
+        dst.history[:, :generated].copy_(src.history[:, :generated])
+        dst.token.copy_(src.token)
+        dst.unfinished.copy_(src.unfinished)
+        dst.lengths.copy_(src.lengths)
+        dst.index.copy_(src.index)
+        dst.rope.copy_(src.rope)
+        dst.position.copy_(src.position)
+        return dst
 
     def __call__(self, inputs, limit, eos, pad):
         model = self.model
         input_ids, prompt_mask = inputs.input_ids, inputs.attention_mask
         batch, prompt_length = input_ids.shape
-        # Reuse graphs across prompt lengths without reserving the entire model context.
-        capacity = (prompt_length + limit + 255) // 256 * 256
-        key = (batch, capacity, tuple(sorted(eos)), pad)
-        plan = self.graphs.get(key)
-        if plan is None:
-            # Bound cached graph allocations when the input size varies across a full run.
-            if len(self.graphs) >= 3:
-                self.graphs.pop(next(iter(self.graphs)))
-            plan = self.graphs[key] = DecodeGraph(
-                model, batch, capacity, input_ids.device, key[2], pad, eager_decode_attn=self.eager_decode_attn)
+        eos_key = tuple(sorted(eos))
+        full_capacity = _round_capacity(prompt_length + limit)
+        if limit > self.tier1_gen_budget:
+            capacity = min(full_capacity, _round_capacity(prompt_length + self.tier1_gen_budget))
         else:
+            capacity = full_capacity
+        plan, created = self._get_or_create(batch, capacity, input_ids.device, eos_key, pad)
+        if not created:
             plan.cache.reset()
         first = model(**inputs, past_key_values=plan.cache, use_cache=True, logits_to_keep=1)
         if self.causal_conv:
@@ -650,13 +828,26 @@ class AscendDecodeGraphs:
         plan.valid[:, prompt_length:].fill_(True)
         plan.rope.copy_(prompt_mask.sum(1, keepdim=True) + first.rope_deltas)
         plan.position.fill_(prompt_length)
-        # Check EOS between groups of replays so the host can queue consecutive
-        # steps. The graph records each row's true end before padding it.
+        # Adaptive EOS polling avoids wasted graph replays on 1-3 token VQA/classification
+        # tasks while amortizing host syncs on long detection sequences.
         generated = 1
         while generated < limit and plan.unfinished.any().item():
+            room = plan.capacity - (prompt_length + generated)
+            if room <= 0:
+                plan = self._migrate_plan(plan, batch, full_capacity, input_ids.device, eos_key, pad,
+                                          prompt_length, generated)
+                room = plan.capacity - (prompt_length + generated)
             if plan.graph is None:
                 plan.capture()
-            steps = min(4, limit - generated)
+            max_steps = min(limit - generated, room)
+            if generated == 1:
+                steps = 1
+            elif generated < 8:
+                steps = min(2, max_steps)
+            elif generated < 32:
+                steps = min(4, max_steps)
+            else:
+                steps = min(8, max_steps)
             for _ in range(steps):
                 plan.graph.replay()
             self.replay_count += steps
@@ -666,9 +857,11 @@ class AscendDecodeGraphs:
 
 
 class DecodeGraph:
-    def __init__(self, model, batch, capacity, device, eos, pad, eager_decode_attn=False):
+    def __init__(self, model, batch, capacity, device, eos, pad, eager_decode_attn=False, fia_decode_attn=False):
         self.model = model
+        self.capacity = capacity
         self.eager_decode_attn = eager_decode_attn
+        self.fia_decode_attn = fia_decode_attn
         self.cache = StaticCache(config=model.config, max_cache_len=capacity)
         self.valid = torch.zeros((batch, capacity), device=device, dtype=torch.bool)
         self.token = torch.zeros((batch, 1), device=device, dtype=torch.long)
@@ -701,7 +894,17 @@ class DecodeGraph:
     def step(self):
         mask_bool = (self.valid & (self.columns <= self.position))[:, None, None, :]
         token = torch.where(self.unfinished, self.token, self.pad)
-        if self.eager_decode_attn:
+        if self.fia_decode_attn:
+            atten_mask = ~mask_bool
+            prev_attn = self.model.config.text_config._attn_implementation
+            self.model.config.text_config._attn_implementation = 'ascend_fia_decode'
+            try:
+                output = self.model(input_ids=token, position_ids=self.rope,
+                                    attention_mask={'full_attention': atten_mask, 'linear_attention': None},
+                                    past_key_values=self.cache, use_cache=True, logits_to_keep=1)
+            finally:
+                self.model.config.text_config._attn_implementation = prev_attn
+        elif self.eager_decode_attn:
             mask = torch.where(mask_bool, self.mask_zero, self.mask_min)
             prev_attn = self.model.config.text_config._attn_implementation
             self.model.config.text_config._attn_implementation = 'eager'

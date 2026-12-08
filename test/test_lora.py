@@ -1,6 +1,7 @@
 """Generate test/validation answers with dense Qwen3.5 + optional LoRA; preview by default."""
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import datetime, timezone, timedelta
 import importlib.util
@@ -135,8 +136,48 @@ def save_metrics(output, samples, max_dets):
     print('Primary metrics:', json.dumps(report['primary_metrics'], ensure_ascii=False))
 
 
+def prepare_batch_inputs(processor, samples, root, data_root=None, enable_thinking=False, workers=8, pool=None):
+    messages = [user_messages(sample, root, data_root) for sample in samples]
+    if len(messages) <= 1 or workers <= 1 or getattr(processor.tokenizer, 'padding_side', None) != 'left':
+        return processor.apply_chat_template(
+            messages, tokenize=True, add_generation_prompt=True, processor_kwargs={'padding': True},
+            return_dict=True, return_tensors='pt', enable_thinking=enable_thinking)
+    import torch
+    from transformers import BatchFeature
+
+    def process_one(msg):
+        return processor.apply_chat_template(
+            [msg], tokenize=True, add_generation_prompt=True,
+            return_dict=True, return_tensors='pt', enable_thinking=enable_thinking)
+
+    if pool is not None:
+        parts = list(pool.map(process_one, messages))
+    else:
+        with ThreadPoolExecutor(max_workers=min(workers, len(messages))) as local_pool:
+            parts = list(local_pool.map(process_one, messages))
+    pad_id = processor.tokenizer.pad_token_id
+    max_len = max(part['input_ids'].shape[1] for part in parts)
+    batch = len(parts)
+    merged = {}
+    for key in parts[0].keys():
+        tensors = [part[key] for part in parts]
+        if key == 'input_ids':
+            out = torch.full((batch, max_len), pad_id, dtype=tensors[0].dtype)
+            for i, tensor in enumerate(tensors):
+                out[i, max_len - tensor.shape[1]:] = tensor[0]
+            merged[key] = out
+        elif key in ('attention_mask', 'mm_token_type_ids'):
+            out = torch.zeros((batch, max_len), dtype=tensors[0].dtype)
+            for i, tensor in enumerate(tensors):
+                out[i, max_len - tensor.shape[1]:] = tensor[0]
+            merged[key] = out
+        else:
+            merged[key] = torch.cat(tensors, dim=0)
+    return BatchFeature(merged)
+
+
 def generate_predictions(model, processor, samples, root, device, limit, data_root=None, enable_thinking=False,
-                         decode_graphs=None):
+                         decode_graphs=None, prepared_inputs=None):
     """Left-padded batch; remove prompt and each row's EOS padding independently."""
     # Some copied model directories lack generation_config.json and inherit
     # <|endoftext|> from text_config rather than the chat tokenizer's <|im_end|>.
@@ -147,10 +188,9 @@ def generate_predictions(model, processor, samples, root, device, limit, data_ro
     eos.discard(None)
     if not eos:
         raise ValueError('No EOS token configured for generation')
-    inputs = processor.apply_chat_template(
-        [user_messages(sample, root, data_root) for sample in samples],
-        tokenize=True, add_generation_prompt=True, processor_kwargs={'padding': True},
-        return_dict=True, return_tensors='pt', enable_thinking=enable_thinking).to(device)
+    if prepared_inputs is None:
+        prepared_inputs = prepare_batch_inputs(processor, samples, root, data_root, enable_thinking=enable_thinking)
+    inputs = prepared_inputs.to(device)
     pad = processor.tokenizer.pad_token_id
     if decode_graphs is not None:
         generated = decode_graphs(inputs, limit, eos, pad)
@@ -400,9 +440,14 @@ def main():
             print(f'[rank {rank}] Merging LoRA into memory for inference...', flush=True)
             model = model.merge_and_unload(safe_merge=True)
     if args.ascend_dense_mlp:
-        from ascend_inference import fuse_dense_mlp
+        from ascend_inference import fuse_dense_mlp, fuse_packed_norms
 
         fuse_dense_mlp(model)
+        fuse_packed_norms(model)
+    if any(getattr(args, name) for name in ascend_options):
+        from ascend_inference import install_ascend_vision_optimizations
+
+        install_ascend_vision_optimizations(model)
     model.eval()
     model.config.use_cache = True
     model.config.text_config.use_cache = True
@@ -439,7 +484,7 @@ def main():
         if args.ascend_gdn:
             from ascend_inference import npu_gdn_kernels
 
-            kernels.enter_context(npu_gdn_kernels(fast_recurrent=args.ascend_packed))
+            kernels.enter_context(npu_gdn_kernels(fast_recurrent=(args.ascend_packed or args.ascend_dense_mlp)))
         if args.ascend_causal_conv:
             from ascend_inference import npu_causal_conv_kernels
 
@@ -458,26 +503,38 @@ def main():
                                      decode_graphs=decode_graphs)
                 synchronize()
                 benchmark[task] = {'samples': 0, 'output_tokens': 0, 'seconds': 0.0}
-            for start in range(0, len(pending), batch_size):
-                batch = pending[start:start+batch_size]
-                batch_start = time.perf_counter()
-                rows = generate_predictions(model, processor, batch, args.project_root, device, limit, args.data_root,
-                                            enable_thinking=args.enable_thinking, decode_graphs=decode_graphs)
-                if args.benchmark:
-                    synchronize()
-                    stats = benchmark[task]
-                    stats['seconds'] += time.perf_counter() - batch_start
-                    stats['samples'] += len(rows)
-                    stats['output_tokens'] += sum(row['output_tokens'] for row in rows)
-                for row in rows:
-                    stream.write(json.dumps(row, ensure_ascii=False)+'\n')
-                stream.flush()
-                completed += len(rows)
-                generated_count += len(rows)
-                output_tokens += sum(row['output_tokens'] for row in rows)
-                elapsed = time.perf_counter()-started
-                print(f'[rank {rank}] {completed}/{len(assigned)} generated; '
-                      f'{generated_count/elapsed:.3f} samples/s; {output_tokens/elapsed:.1f} output tokens/s', flush=True)
+            batches = [pending[start:start+batch_size] for start in range(0, len(pending), batch_size)]
+            with ThreadPoolExecutor(max_workers=1) as prefetch_pool, ThreadPoolExecutor(max_workers=8) as img_pool:
+                next_future = None
+                for idx, batch in enumerate(batches):
+                    batch_start = time.perf_counter()
+                    prepared = (next_future.result() if next_future is not None
+                                else prepare_batch_inputs(processor, batch, args.project_root, args.data_root,
+                                                          enable_thinking=args.enable_thinking, pool=img_pool))
+                    if idx + 1 < len(batches):
+                        next_future = prefetch_pool.submit(
+                            prepare_batch_inputs, processor, batches[idx + 1], args.project_root, args.data_root,
+                            args.enable_thinking, 8, img_pool)
+                    else:
+                        next_future = None
+                    rows = generate_predictions(model, processor, batch, args.project_root, device, limit,
+                                                args.data_root, enable_thinking=args.enable_thinking,
+                                                decode_graphs=decode_graphs, prepared_inputs=prepared)
+                    if args.benchmark:
+                        synchronize()
+                        stats = benchmark[task]
+                        stats['seconds'] += time.perf_counter() - batch_start
+                        stats['samples'] += len(rows)
+                        stats['output_tokens'] += sum(row['output_tokens'] for row in rows)
+                    for row in rows:
+                        stream.write(json.dumps(row, ensure_ascii=False)+'\n')
+                    stream.flush()
+                    completed += len(rows)
+                    generated_count += len(rows)
+                    output_tokens += sum(row['output_tokens'] for row in rows)
+                    elapsed = time.perf_counter()-started
+                    print(f'[rank {rank}] {completed}/{len(assigned)} generated; '
+                          f'{generated_count/elapsed:.3f} samples/s; {output_tokens/elapsed:.1f} output tokens/s', flush=True)
     if args.benchmark:
         overall = {key: sum(stats[key] for stats in benchmark.values()) for key in ('seconds', 'samples', 'output_tokens')}
         report = {'overall': overall, 'tasks': benchmark}
