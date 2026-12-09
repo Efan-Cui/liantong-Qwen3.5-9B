@@ -33,7 +33,7 @@
 
 ## 环境与验证范围
 
-沿用原项目environment.yml和requirements文件，不引入新运行依赖。训练入口要求兼容版本的MS-SWIFT、Transformers、PEFT，详见docs/ENVIRONMENT.md。模块名称依据工作区保存的Qwen3.5模型实现编写。
+沿用原项目environment.yml和requirements文件，不引入新运行依赖。训练入口要求兼容版本的MS-SWIFT、Transformers、PEFT，详见docs/ENVIRONMENT-nvidia.md。模块名称依据工作区保存的Qwen3.5模型实现编写。
 
 本地仅进行代码静态检查；没有模型、GPU训练、推理或冒烟测试。远程运行时会先打印LoRA范围；MS-SWIFT/PEFT应记录选中的适配模块。若远程模型实现更改了模块命名，需根据实际模型调整tools/lora_scope.py，不能忽略目标模块不匹配的错误。
 
