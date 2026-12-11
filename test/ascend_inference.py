@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from functools import wraps
 import importlib.util
 from pathlib import Path
+import time
 from unittest.mock import patch
 
 import torch
@@ -76,27 +77,57 @@ class AscendQuantLinear(nn.Module):
 
 
 class AscendFusedQuantLinear(nn.Module):
-    """Combine packed projections with a shared BF16 input."""
+    """Combine packed projections with a shared BF16 input and zero-free compact LoRA."""
 
     def __init__(self, projections):
         super().__init__()
         self.in_features = projections[0].in_features
         self.group_size = projections[0].group_size
         self.widths = tuple(proj.out_features for proj in projections)
+        self.offsets = []
+        offset = 0
+        for width in self.widths:
+            self.offsets.append((offset, offset + width))
+            offset += width
         self.register_buffer('weight', torch.cat([proj.weights[0].T for proj in projections]).T)
         self.register_buffer('scale', torch.cat([proj.scales[0].T for proj in projections]).T)
         self.register_buffer('lora_a', None)
-        self.register_buffer('lora_b', None)
+        self.register_buffer('lora_b_stacked', None)
+        self.lora_b_parts = nn.ParameterList()
+        self.lora_ranks = ()
+        self.lora_uniform = False
         if projections[0].lora_a is not None:
             self.lora_a = torch.cat([proj.lora_a for proj in projections]).contiguous()
-            self.lora_b = torch.block_diag(*(proj.lora_b for proj in projections)).contiguous()
+            self.lora_ranks = tuple(proj.lora_a.shape[0] for proj in projections)
+            if len(set(self.widths)) == 1 and len(set(self.lora_ranks)) == 1:
+                # Equal-width projections (e.g. gate_proj + up_proj) fuse into a single zero-free BMM.
+                self.lora_uniform = True
+                self.lora_b_stacked = torch.stack(
+                    [proj.lora_b.T.contiguous() for proj in projections], dim=0
+                ).contiguous()
+            else:
+                # Heterogeneous widths (e.g. QKV or GDN 4-way proj) avoid 67-75% block_diag zero waste.
+                for proj in projections:
+                    self.lora_b_parts.append(nn.Parameter(proj.lora_b.contiguous(), requires_grad=False))
 
     def forward_raw(self, inputs):
         flat = inputs.reshape(-1, self.in_features).contiguous()
         projected = torch_npu.npu_weight_quant_batchmatmul(
             flat, self.weight, self.scale, antiquant_group_size=self.group_size)
         if self.lora_a is not None:
-            projected.add_(F.linear(F.linear(flat, self.lora_a), self.lora_b))
+            hidden = F.linear(flat, self.lora_a)
+            if self.lora_uniform:
+                num_parts = len(self.widths)
+                rank = self.lora_ranks[0]
+                batched = hidden.view(flat.shape[0], num_parts, rank).transpose(0, 1)
+                delta = torch.bmm(batched, self.lora_b_stacked).transpose(0, 1).reshape(flat.shape[0], -1)
+                projected.add_(delta)
+            else:
+                r_offset = 0
+                for rank, (start, end), lora_b in zip(self.lora_ranks, self.offsets, self.lora_b_parts):
+                    part = hidden[:, r_offset:r_offset + rank]
+                    r_offset += rank
+                    projected[:, start:end].add_(F.linear(part, lora_b))
         return projected.reshape(*inputs.shape[:-1], projected.shape[-1])
 
     def forward(self, inputs):
@@ -305,11 +336,15 @@ def fuse_packed_norms(model):
             model.set_submodule(name, AscendGatedRMSNorm(module) if has_triton else AscendNativeGatedRMSNorm(module))
 
 
-def install_ascend_vision_optimizations(model):
-    """Replace per-image vision SDPA loops and FP32 RoPE with native TND fusion attention and npu_rotary_mul."""
+_VISION_CU_SEQLENS_CACHE = ContextVar('ascend_vision_cu_seqlens', default=None)
+
+
+def install_ascend_vision_optimizations(model, max_visual_tokens=0):
+    """Install TND fusion attention, single-sync cu_seqlens cache, and optional chunked ViT forward."""
     if not (hasattr(torch_npu, 'npu_fusion_attention') and hasattr(torch_npu, 'npu_rotary_mul')):
         return 0
-    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionAttention
+    from transformers.modeling_outputs import BaseModelOutputWithPooling
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionAttention, Qwen3_5VisionModel
 
     count = 0
     for module in model.modules():
@@ -333,7 +368,14 @@ def install_ascend_vision_optimizations(model):
                 sin4 = sin.to(q.dtype).unsqueeze(0).unsqueeze(2)
                 q = torch_npu.npu_rotary_mul(q.unsqueeze(0), cos4, sin4).squeeze(0)
                 k = torch_npu.npu_rotary_mul(k.unsqueeze(0), cos4, sin4).squeeze(0)
-                cu = cu_seqlens[1:].tolist()
+                cache = _VISION_CU_SEQLENS_CACHE.get()
+                cache_key = (cu_seqlens.data_ptr(), cu_seqlens.shape[0])
+                if cache is not None and cache_key in cache:
+                    cu = cache[cache_key]
+                else:
+                    cu = cu_seqlens[1:].tolist()
+                    if cache is not None:
+                        cache[cache_key] = cu
                 attn_output = torch_npu.npu_fusion_attention(
                     q, k, v.contiguous(),
                     head_num=mod.num_heads,
@@ -349,8 +391,66 @@ def install_ascend_vision_optimizations(model):
 
         module.forward = make_forward(module, original_forward)
         count += 1
+
+    # Wrap VisionModel.forward to share cu_seqlens host sync across all 27 blocks
+    # and optionally split oversized visual batches into memory-bounded chunks.
+    for module in model.modules():
+        if not isinstance(module, Qwen3_5VisionModel):
+            continue
+        orig_vision_forward = module.forward
+
+        def make_vision_wrapper(orig, token_limit):
+            @wraps(orig)
+            def wrapped_vision_forward(hidden_states, grid_thw, **kwargs):
+                can_chunk = (
+                    token_limit > 0
+                    and grid_thw is not None
+                    and grid_thw.shape[0] > 1
+                    and hidden_states.shape[0] > token_limit
+                    and not kwargs.get('output_attentions')
+                    and not kwargs.get('output_hidden_states')
+                )
+                if not can_chunk:
+                    token = _VISION_CU_SEQLENS_CACHE.set({})
+                    try:
+                        return orig(hidden_states, grid_thw, **kwargs)
+                    finally:
+                        _VISION_CU_SEQLENS_CACHE.reset(token)
+
+                item_tokens = grid_thw.prod(-1).tolist()
+                pooled_chunks = []
+                idx = 0
+                patch_offset = 0
+                total_items = len(item_tokens)
+                while idx < total_items:
+                    chunk_start_idx = idx
+                    chunk_patches = 0
+                    while idx < total_items:
+                        next_patches = item_tokens[idx]
+                        if chunk_patches > 0 and chunk_patches + next_patches > token_limit:
+                            break
+                        chunk_patches += next_patches
+                        idx += 1
+                    chunk_pixels = hidden_states[patch_offset:patch_offset + chunk_patches]
+                    chunk_grid = grid_thw[chunk_start_idx:idx]
+                    patch_offset += chunk_patches
+                    token = _VISION_CU_SEQLENS_CACHE.set({})
+                    try:
+                        out = orig(chunk_pixels, chunk_grid, **kwargs)
+                    finally:
+                        _VISION_CU_SEQLENS_CACHE.reset(token)
+                    pooled_chunks.append(out.pooler_output)
+                merged = torch.cat(pooled_chunks, dim=0)
+                return BaseModelOutputWithPooling(last_hidden_state=None, pooler_output=merged)
+
+            return wrapped_vision_forward
+
+        module.forward = make_vision_wrapper(orig_vision_forward, int(max_visual_tokens or 0))
+        break
+
     if count:
-        print(f'Ascend TND vision attention + npu_rotary_mul layers: {count}', flush=True)
+        chunk_msg = f', chunk_limit={max_visual_tokens}' if max_visual_tokens else ''
+        print(f'Ascend TND vision attention + npu_rotary_mul layers: {count} (1x cu_seqlens sync{chunk_msg})', flush=True)
     return count
 
 
@@ -733,9 +833,10 @@ def _round_capacity(needed):
 
 
 class AscendDecodeGraphs:
-    """Capture fixed-shape decode steps with two-tier KV capacity, native FIA GQA, and LRU caching."""
+    """Capture fixed-shape decode steps with two-tier KV capacity, bucketed batching, native FIA GQA, and LRU caching."""
 
-    def __init__(self, model, causal_conv=False, max_cached_graphs=8, tier1_gen_budget=512):
+    def __init__(self, model, causal_conv=False, max_cached_graphs=8, tier1_gen_budget=512,
+                 batch_buckets=None, max_cache_bytes=None):
         self.model = model
         self.has_fla_conv = importlib.util.find_spec('fla_npu') is not None
         self.causal_conv = bool(causal_conv and self.has_fla_conv)
@@ -749,12 +850,39 @@ class AscendDecodeGraphs:
             torch.npu.config.allow_internal_format = False
         self.max_cached_graphs = max_cached_graphs
         self.tier1_gen_budget = tier1_gen_budget
+        self.batch_buckets = tuple(sorted(set(batch_buckets))) if batch_buckets else None
+        self.max_cache_bytes = int(max_cache_bytes) if max_cache_bytes else None
         self.graphs = OrderedDict()
+        self.graph_bytes = {}
         self.replay_count = 0
+        self.capture_count = 0
+
+    def _estimate_plan_bytes(self, batch, capacity):
+        text_cfg = getattr(self.model.config, 'text_config', self.model.config)
+        layer_types = getattr(text_cfg, 'layer_types', None) or []
+        num_full = sum(1 for t in layer_types if t == 'full_attention') or 8
+        num_linear = sum(1 for t in layer_types if t == 'linear_attention') or 24
+        kv_heads = getattr(text_cfg, 'num_key_value_heads', 4)
+        head_dim = getattr(text_cfg, 'head_dim', 256)
+        v_heads = getattr(text_cfg, 'linear_num_value_heads', 32)
+        k_dim = getattr(text_cfg, 'linear_key_head_dim', 128)
+        v_dim = getattr(text_cfg, 'linear_value_head_dim', 128)
+        kv_bytes = batch * capacity * num_full * kv_heads * head_dim * 2 * 2
+        gdn_bytes = batch * num_linear * v_heads * k_dim * v_dim * 4
+        return kv_bytes + gdn_bytes
+
+    def _select_bucket(self, batch):
+        if not self.batch_buckets:
+            return batch
+        for bucket in self.batch_buckets:
+            if bucket >= batch:
+                return bucket
+        return batch
 
     def clear(self):
         if self.graphs:
             self.graphs.clear()
+            self.graph_bytes.clear()
             torch.npu.empty_cache()
 
     def _get_or_create(self, batch, capacity, device, eos_key, pad):
@@ -763,9 +891,17 @@ class AscendDecodeGraphs:
         if plan is not None:
             self.graphs.move_to_end(key)
             return plan, False
-        if len(self.graphs) >= self.max_cached_graphs:
-            while len(self.graphs) >= self.max_cached_graphs:
-                self.graphs.popitem(last=False)
+        needed_bytes = self._estimate_plan_bytes(batch, capacity)
+        evicted = False
+        while self.graphs and (
+            len(self.graphs) >= self.max_cached_graphs
+            or (self.max_cache_bytes is not None
+                and sum(self.graph_bytes.values()) + needed_bytes > self.max_cache_bytes)
+        ):
+            old_key, _ = self.graphs.popitem(last=False)
+            self.graph_bytes.pop(old_key, None)
+            evicted = True
+        if evicted:
             torch.npu.empty_cache()
         plan = DecodeGraph(
             self.model, batch, capacity, device, eos_key, pad,
@@ -773,6 +909,7 @@ class AscendDecodeGraphs:
             fia_decode_attn=self.fia_decode_attn,
         )
         self.graphs[key] = plan
+        self.graph_bytes[key] = needed_bytes
         return plan, True
 
     def _migrate_plan(self, src, batch, full_capacity, device, eos_key, pad, prompt_length, generated):
@@ -807,45 +944,87 @@ class AscendDecodeGraphs:
         dst.position.copy_(src.position)
         return dst
 
-    def __call__(self, inputs, limit, eos, pad):
+    def _pad_inputs_for_bucket(self, inputs, bucket_batch, pad):
+        orig_ids = inputs['input_ids']
+        real_batch, seq_len = orig_ids.shape
+        pad_rows = bucket_batch - real_batch
+        if pad_rows <= 0:
+            return inputs
+        padded = dict(inputs)
+        pad_ids = torch.full((pad_rows, seq_len), pad, dtype=orig_ids.dtype, device=orig_ids.device)
+        padded['input_ids'] = torch.cat((orig_ids, pad_ids), dim=0)
+        orig_mask = inputs['attention_mask']
+        pad_mask = torch.zeros((pad_rows, seq_len), dtype=orig_mask.dtype, device=orig_mask.device)
+        # Keep the last token position active on dummy rows to avoid all-zero softmax NaN during prefill.
+        pad_mask[:, -1] = 1
+        padded['attention_mask'] = torch.cat((orig_mask, pad_mask), dim=0)
+        if 'mm_token_type_ids' in inputs and inputs['mm_token_type_ids'] is not None:
+            orig_mm = inputs['mm_token_type_ids']
+            pad_mm = torch.zeros((pad_rows, orig_mm.shape[1]), dtype=orig_mm.dtype, device=orig_mm.device)
+            padded['mm_token_type_ids'] = torch.cat((orig_mm, pad_mm), dim=0)
+        return padded
+
+    def __call__(self, inputs, limit, eos, pad, on_first_token=None, on_step=None, force_step_one=False):
         model = self.model
-        input_ids, prompt_mask = inputs.input_ids, inputs.attention_mask
-        batch, prompt_length = input_ids.shape
+        orig_input_ids = inputs['input_ids']
+        real_batch, prompt_length = orig_input_ids.shape
+        bucket_batch = self._select_bucket(real_batch)
+        run_inputs = self._pad_inputs_for_bucket(inputs, bucket_batch, pad) if bucket_batch > real_batch else inputs
+        input_ids, prompt_mask = run_inputs['input_ids'], run_inputs['attention_mask']
         eos_key = tuple(sorted(eos))
         full_capacity = _round_capacity(prompt_length + limit)
         if limit > self.tier1_gen_budget:
             capacity = min(full_capacity, _round_capacity(prompt_length + self.tier1_gen_budget))
         else:
             capacity = full_capacity
-        plan, created = self._get_or_create(batch, capacity, input_ids.device, eos_key, pad)
+        plan, created = self._get_or_create(bucket_batch, capacity, input_ids.device, eos_key, pad)
         if not created:
             plan.cache.reset()
-        first = model(**inputs, past_key_values=plan.cache, use_cache=True, logits_to_keep=1)
+        if hasattr(model, 'model') and hasattr(model.model, 'rope_deltas'):
+            model.model.rope_deltas = None
+        first = model(**run_inputs, past_key_values=plan.cache, use_cache=True, logits_to_keep=1)
         if self.causal_conv:
             plan.prepare_conv_states()
         current = first.logits[:, -1].argmax(-1, keepdim=True)
+        if on_first_token is not None:
+            on_first_token(time.perf_counter())
         plan.token.copy_(current)
         plan.history[:, :1].copy_(current)
         plan.unfinished.copy_(~(current == plan.eos).any(-1, keepdim=True))
         plan.lengths.fill_(1)
+        if bucket_batch > real_batch:
+            plan.unfinished[real_batch:].fill_(False)
+            plan.lengths[real_batch:].zero_()
         plan.index.zero_()
         plan.valid[:, :prompt_length].copy_(prompt_mask)
         plan.valid[:, prompt_length:].fill_(True)
-        plan.rope.copy_(prompt_mask.sum(1, keepdim=True) + first.rope_deltas)
+        if bucket_batch > real_batch:
+            plan.valid[real_batch:].fill_(False)
+        rope_pos = prompt_mask.sum(1, keepdim=True)
+        if first.rope_deltas is not None and first.rope_deltas.shape[0] == bucket_batch:
+            rope_pos = rope_pos + first.rope_deltas
+        plan.rope.copy_(rope_pos)
         plan.position.fill_(prompt_length)
-        # Adaptive EOS polling avoids wasted graph replays on 1-3 token VQA/classification
-        # tasks while amortizing host syncs on long detection sequences.
+        if on_step is not None:
+            first_tokens = [[t] for t in current[:real_batch, 0].tolist()]
+            unfinished_flags = plan.unfinished[:real_batch, 0].tolist()
+            on_step(first_tokens, unfinished_flags, 1)
+        # Adaptive EOS polling avoids wasted graph replays on short answers while amortizing host syncs
+        # on long sequences; streaming mode sets force_step_one=True for single-token incremental emission.
         generated = 1
-        while generated < limit and plan.unfinished.any().item():
+        while generated < limit and plan.unfinished[:real_batch].any().item():
             room = plan.capacity - (prompt_length + generated)
             if room <= 0:
-                plan = self._migrate_plan(plan, batch, full_capacity, input_ids.device, eos_key, pad,
+                plan = self._migrate_plan(plan, bucket_batch, full_capacity, input_ids.device, eos_key, pad,
                                           prompt_length, generated)
                 room = plan.capacity - (prompt_length + generated)
             if plan.graph is None:
                 plan.capture()
+                self.capture_count += 1
             max_steps = min(limit - generated, room)
-            if generated == 1:
+            if force_step_one:
+                steps = 1
+            elif generated == 1:
                 steps = 1
             elif generated < 8:
                 steps = min(2, max_steps)
@@ -853,12 +1032,17 @@ class AscendDecodeGraphs:
                 steps = min(4, max_steps)
             else:
                 steps = min(8, max_steps)
+            prev_generated = generated
             for _ in range(steps):
                 plan.graph.replay()
             self.replay_count += steps
             generated += steps
-        generated = plan.lengths.max().item()
-        return torch.cat((input_ids, plan.history[:, :generated]), dim=1)
+            if on_step is not None:
+                step_rows = plan.history[:real_batch, prev_generated:generated].tolist()
+                unfinished_flags = plan.unfinished[:real_batch, 0].tolist()
+                on_step(step_rows, unfinished_flags, generated)
+        final_len = int(plan.lengths[:real_batch].max().item())
+        return torch.cat((orig_input_ids, plan.history[:real_batch, :final_len]), dim=1)
 
 
 class DecodeGraph:
