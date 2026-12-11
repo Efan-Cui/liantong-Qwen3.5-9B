@@ -933,6 +933,16 @@ class ServiceState:
             answer['batch_output_tokens'] = batch_output_tokens
             answer['batch_seconds'] = batch_seconds
             answer['batch_tps'] = batch_tps
+        batch_summary = {
+            'event': 'batch_summary',
+            'media_type': 'video' if any(r.get('has_video') for r in requests) else 'image_or_text',
+            'batch_size': len(requests),
+            'batch_output_tokens': batch_output_tokens,
+            'batch_seconds': round(batch_seconds, 2),
+            'batch_tps': round(batch_tps, 1),
+            'batch_qps': round(len(requests) / batch_seconds, 2),
+        }
+        api_logger.info('%s', json.dumps(batch_summary, ensure_ascii=False))
         return answers
 
 
