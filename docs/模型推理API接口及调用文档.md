@@ -332,15 +332,36 @@ curl -fsS http://223.111.149.133:40012/v1/chat/completions \
 
 `/metrics` 提供请求数、TTFT/E2E 延迟直方图（P50/P95）、生成 token 总数、排队/处理中请求数、batch 分布、NPU Graph 统计、OOM 自愈次数及后台采样的 NPU HBM/AICore/温度/功耗指标。可配合 `bash scripts/monitor_inference.sh --url http://127.0.0.1:1201 --pretty --alert-hbm-mb 27648` 进行结构化实时监控与阈值告警。
 
-### 7.3 问答日志、监控与上传媒体按天归档
+### 7.3 服务端路径总览（模型、归档与监控）
 
-服务与监控脚本默认按北京时间（`YYYY-MM-DD`）自动归档至 `/data/quant/serve_data`（可通过 `--archive-dir` 修改或 `--no-archive` 关闭）：
+| 类别 | 默认路径 / 接口 | 说明 |
+|---|---|---|
+| **量化基座模型路径** | `/data/quant/model/base` | Qwen3.5-9B 混合 INT4/INT8（`compressed-tensors`）量化基座权重，可通过 `--model` 修改 |
+| **LoRA 适配器路径** | `/data/quant/model/adapter` | 配套 FP16 LoRA 权重（`checkpoint-18396`），可通过 `--adapter` 修改 |
+| **服务器媒体根目录** | `/data/quant/data` | `POST /infer` 允许读取的服务器本地媒体目录，可通过 `--media-root` 修改 |
+| **按天归档根目录** | `/data/quant/serve_data` | 服务与监控脚本默认按北京时间（`YYYY-MM-DD`）自动归档，可通过 `--archive-dir` 修改或 `--no-archive` 关闭 |
+| **问答日志路径** | `/data/quant/serve_data/YYYY-MM-DD/qa_log.jsonl` | 逐条记录时间、`request_id`、提示词、完整回答、耗时、单条 `avg_tps` 及归档媒体路径 |
+| **整批吞吐日志路径** | `/data/quant/serve_data/YYYY-MM-DD/batch_summary.jsonl` | 逐批记录 `batch_size`、`batch_output_tokens`、`batch_tps`、`batch_qps` |
+| **上传媒体归档目录** | `/data/quant/serve_data/YYYY-MM-DD/media/` | 保存通过 `/infer/upload`（及 `/v1/chat/completions` base64）上传的原始图片/视频 |
+| **监控落盘日志路径** | `/data/quant/serve_data/YYYY-MM-DD/monitor.jsonl` | 运行 `scripts/monitor_inference.sh` 且未指定 `--log-file` 时自动按天写入的结构化监控与告警日志（指定 `--log-file` 则写入自定义路径） |
+| **实时监控拉取接口** | `GET http://127.0.0.1:1201/metrics`（外部 `40012/metrics`） | 进程内存中实时暴露的 Prometheus 指标（含 QPS/延迟直方图/NPU HBM/AICore/温度/功耗） |
+| **30 GiB 压测结果目录** | `/data/quant/qwen_lora_layers_project_quant/outputs/` | 存放 `serve_bench_32g_baseline.json`、`serve_bench_30g_highload.json` 等压测报告 |
+
+#### 归档目录结构示意
 
 ```text
 /data/quant/serve_data/
-└── YYYY-MM-DD/
-    ├── qa_log.jsonl         # 每次问答完整记录（时间、request_id、prompt、完整回答、耗时、吞吐、归档媒体路径）
-    ├── batch_summary.jsonl  # 每批 NPU 真实总吞吐汇总（batch_tps、batch_qps）
-    ├── monitor.jsonl        # monitor_inference.sh 按天写入的结构化监控与告警记录
-    └── media/               # 上传的图片与视频原件（HHMMSS_<request_id>_<文件名>，防重名覆盖）
+└── YYYY-MM-DD/                       # 按北京时间自动分天创建（例如 2026-12-11）
+    ├── qa_log.jsonl                  # 每次问答完整记录（含 prompt、完整 answer、耗时、avg_tps、archived_media）
+    ├── batch_summary.jsonl           # 每批 NPU 真实总吞吐汇总（batch_tps、batch_qps）
+    ├── monitor.jsonl                 # monitor_inference.sh 按天写入的结构化监控与告警记录
+    └── media/                        # 上传的图片与视频原件
+        ├── 120630_a1b2c3d4_2.png     # 命名规则：HHMMSS_<request_id>_<原文件名>，防重名覆盖
+        └── 120630_e5f6g7h8_1.mp4
+```
+
+运行监控脚本（终端实时展示 + 自动按天写入 `/data/quant/serve_data/YYYY-MM-DD/monitor.jsonl`）：
+
+```bash
+bash scripts/monitor_inference.sh   --url http://127.0.0.1:1201   --interval 15   --pretty   --alert-hbm-mb 27648
 ```
