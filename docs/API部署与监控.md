@@ -1,6 +1,6 @@
 # Qwen3.5 推理 API 与监控（面向昇腾 910B4 32GB 优化版）
 
-服务支持两种后端。`ascend` 直接使用项目的昇腾混合 INT4/INT8 权重加载、无零分片融合 LoRA、Triton GDN、视觉分块微批、全场景分桶 `AscendDecodeGraphs` 与动态显存预算调度，是当前已验证的主交付路径。`vllm-proxy` 保留作为二期可选扩展路径，用于转发至单独验证后的 `vLLM-Ascend` 服务。
+服务采用项目原生昇腾推理后端（`ascend`），直接集成混合 INT4/INT8 权重加载、无零分片融合 LoRA、Triton GDN、视觉分块微批、全场景分桶 `AscendDecodeGraphs` 与动态显存预算调度。
 
 ## 1. 推理框架选型说明（vLLM-Ascend / MindIE vs 原生昇腾引擎）
 
@@ -8,7 +8,7 @@
 - **自定义 5 组 `compressed-tensors` 混合精度**：Visual INT8 per-channel（143 层）、`embed_tokens` INT4 g64、LM INT4 g64（215 层）、`lm_head` INT4 g32、MTP INT4 g128（体积压缩 **70.03%**）；
 - **全模块外挂 FP16 LoRA（`r=64`, 392 MB）**：同时覆盖 27 层 ViT、Vision Merger、24 层 GDN `linear_attn`、8 层 `self_attn` 与 32 层 MLP。
 
-`vLLM-Ascend` 与 `MindIE-LLM` 主推华为 ModelSlim 导出格式（如 W8A8/W4A8），不支持直接加载 `embed_tokens`/`lm_head` INT4 打包权重及 Vision+GDN 动态 LoRA；若改用 W8A8 则压缩率仅约 50%（不满足 `>70%` 验收指标）。因此，**短期主交付继续深化当前原生昇腾引擎（零精度回退、保留已验收 70.03% 压缩率）**；若未来允许离线合并 LoRA 并基于 ModelSlim W4A8 重新量化回归验收，再通过 `--backend vllm-proxy` 演进至 `vLLM-Ascend`。
+`vLLM-Ascend` 与 `MindIE-LLM` 主推华为 ModelSlim 导出格式（如 W8A8/W4A8），不支持直接加载 `embed_tokens`/`lm_head` INT4 打包权重及 Vision+GDN 动态 LoRA；若改用 W8A8 则压缩率仅约 50%（不满足 `>70%` 验收指标）。因此，**短期主交付继续深化当前原生昇腾引擎（零精度回退、保留已验收 70.03% 压缩率）**；若未来允许离线合并 LoRA 并基于 ModelSlim W4A8 重新量化回归验收，再单独评估切换至 `vLLM-Ascend`。
 
 ## 2. 安装与启动
 

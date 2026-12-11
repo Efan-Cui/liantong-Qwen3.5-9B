@@ -18,8 +18,6 @@ import sys
 import tempfile
 import threading
 import time
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
 
 from fastapi import FastAPI, File, Form, HTTPException, Request as APIRequest, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
@@ -29,6 +27,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(PROJECT_ROOT / 'test'))
 sys.path.insert(0, str(PROJECT_ROOT / 'tools'))
+
+from serve.monitor_inference import parse_npu_smi_output
 
 VIDEO_EXTENSIONS = ('.mp4', '.mov', '.mkv', '.avi', '.webm')
 IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.webp')
@@ -134,48 +134,6 @@ class LatencyHistogram:
         lines.append(f'{name}_sum {self.total:.6f}')
         lines.append(f'{name}_count {self.count}')
         return lines
-
-
-def parse_npu_smi_output(text: str) -> list[dict]:
-    """Parse structured per-chip telemetry from `npu-smi info` text output."""
-    lines = text.splitlines()
-    devices = []
-    pending_header = None
-    header_re = re.compile(
-        r'^\|\s*(\d+)\s+([A-Za-z0-9_.-]+)\s*\|\s*(\S+)\s*\|\s*([0-9.]+|NA)\s+(\d+|NA)\s+'
-    )
-    chip_re = re.compile(
-        r'^\|\s*(\d+)\s*\|\s*([0-9a-fA-F:.]+)\s*\|\s*(\d+|NA)\s+(\d+|NA)\s*/\s*(\d+|NA)\s+(\d+|NA)\s*/\s*(\d+|NA)\s*\|'
-    )
-    for line in lines:
-        hm = header_re.match(line)
-        if hm:
-            pending_header = {
-                'npu_id': int(hm.group(1)),
-                'name': hm.group(2),
-                'health': hm.group(3),
-                'power_w': None if hm.group(4) == 'NA' else float(hm.group(4)),
-                'temp_c': None if hm.group(5) == 'NA' else int(hm.group(5)),
-            }
-            continue
-        cm = chip_re.match(line)
-        if cm and pending_header is not None:
-            aicore = None if cm.group(3) == 'NA' else int(cm.group(3))
-            hbm_used = None if cm.group(6) == 'NA' else int(cm.group(6))
-            hbm_total = None if cm.group(7) == 'NA' else int(cm.group(7))
-            entry = {
-                **pending_header,
-                'chip_id': int(cm.group(1)),
-                'bus_id': cm.group(2),
-                'aicore_pct': aicore,
-                'hbm_used_mb': hbm_used,
-                'hbm_total_mb': hbm_total,
-                'hbm_used_pct': round(hbm_used * 100.0 / hbm_total, 2)
-                if (hbm_used is not None and hbm_total) else None,
-            }
-            devices.append(entry)
-            pending_header = None
-    return devices
 
 
 def parse_batch_buckets(spec: str | tuple[int, ...] | list[int] | None) -> tuple[int, ...] | None:
@@ -424,12 +382,8 @@ class ServiceState:
         self.prep_executor.shutdown(wait=False)
 
     def initialize(self):
-        if self.args.backend == 'vllm-proxy':
-            self.ready = True
-            return
-
         import torch
-        import torch_npu
+        import torch_npu  # noqa: F401 - registers torch.npu backend
         from transformers import AutoConfig, AutoProcessor, Qwen3_5ForConditionalGeneration
 
         from qwen35_config import validate_model_config
@@ -532,26 +486,7 @@ class ServiceState:
             eos_list.append(self.processor.tokenizer.eos_token_id)
         return set(eos_list)
 
-    def proxy(self, path, payload=None, method='GET', headers=None):
-        upstream = self.args.vllm_url.rstrip('/') + path
-        body = json.dumps(payload).encode() if payload is not None else None
-        request_headers = {'Content-Type': 'application/json'}
-        if self.args.vllm_api_key:
-            request_headers['Authorization'] = f'Bearer {self.args.vllm_api_key}'
-        if headers:
-            request_headers.update(headers)
-        request = Request(upstream, data=body, headers=request_headers, method=method)
-        try:
-            with urlopen(request, timeout=self.args.vllm_timeout) as response:
-                return response.status, response.read(), response.headers.get('Content-Type', 'application/json')
-        except HTTPError as exc:
-            return exc.code, exc.read(), exc.headers.get('Content-Type', 'application/json')
-        except (URLError, TimeoutError) as exc:
-            raise RuntimeError(f'vLLM upstream is unavailable: {exc}') from exc
-
     def prepare_media_payload(self, payload: MediaRequest, image_bytes: bytes | None = None):
-        if self.args.backend != 'ascend':
-            raise HTTPException(status_code=501, detail='/infer requires the native Ascend backend')
         video_kwargs = {}
         if image_bytes is not None:
             media = {'type': 'image', 'image': load_image(BytesIO(image_bytes))}
@@ -865,9 +800,6 @@ class ServiceState:
                         # Early-release completed short requests without waiting for longer rows in the batch.
                         fut = requests[idx].get('future')
                         if fut is not None and not fut.done():
-                            ans['batch_output_tokens'] = ans['completion_tokens']
-                            ans['batch_seconds'] = max(now - generation_started, 1e-6)
-                            ans['batch_tps'] = ans['completion_tokens'] / ans['batch_seconds']
                             loop.call_soon_threadsafe(lambda f=fut, a=ans: (not f.done()) and f.set_result(a))
 
         with self.torch.inference_mode(), self.gdn_kernels():
@@ -953,9 +885,8 @@ def create_app(args):
     async def lifespan(app):
         try:
             await asyncio.to_thread(state.initialize)
-            if args.backend == 'ascend':
-                state.batch_queue = asyncio.Queue(maxsize=args.max_queue_size)
-                app.state.batch_worker = asyncio.create_task(state.batch_worker())
+            state.batch_queue = asyncio.Queue(maxsize=args.max_queue_size)
+            app.state.batch_worker = asyncio.create_task(state.batch_worker())
         except Exception as exc:
             state.error = str(exc)
             raise
@@ -1003,9 +934,6 @@ def create_app(args):
                         'ttft_seconds': round(result['first_token_seconds'], 2),
                         'output_tokens': result['completion_tokens'],
                         'avg_tps': round(result['average_tps'], 1),
-                        'batch_output_tokens': result['batch_output_tokens'],
-                        'batch_tps': round(result['batch_tps'], 1),
-                        'batch_seconds': round(result['batch_seconds'], 2),
                         'concurrent': result['concurrent_at_arrival'],
                         'batch_size': result['batch_size'],
                     }
@@ -1031,14 +959,7 @@ def create_app(args):
 
     @app.get('/health')
     async def health():
-        upstream_ok = True
-        if args.backend == 'vllm-proxy':
-            try:
-                status, _, _ = await asyncio.to_thread(state.proxy, '/health')
-                upstream_ok = status == 200
-            except RuntimeError:
-                upstream_ok = False
-        healthy = state.ready and upstream_ok
+        healthy = state.ready
         queue_depth = state.batch_queue.qsize() if state.batch_queue is not None else 0
         return JSONResponse({
             'status': 'ok' if healthy else 'unavailable',
@@ -1119,14 +1040,6 @@ def create_app(args):
                 rows.append(f'npu_temperature_celsius{{{lbl}}} {dev["temp_c"]}')
             if dev.get('power_w') is not None:
                 rows.append(f'npu_power_watts{{{lbl}}} {dev["power_w"]}')
-
-        if args.backend == 'vllm-proxy':
-            try:
-                status, upstream_metrics, content_type = await asyncio.to_thread(state.proxy, '/metrics')
-                if status == 200 and 'text' in content_type:
-                    rows.append(upstream_metrics.decode(errors='replace').rstrip())
-            except RuntimeError:
-                rows.append('# vLLM upstream metrics unavailable')
         return '\n'.join(rows) + '\n'
 
     @app.get('/v1/models')
@@ -1141,15 +1054,6 @@ def create_app(args):
             raise HTTPException(status_code=400, detail=f'max_tokens cannot exceed {args.max_new_tokens}')
         model_name = data.get('model') or args.served_model_name
         try:
-            if args.backend == 'vllm-proxy':
-                if payload.stream:
-                    raise HTTPException(status_code=400, detail='Streaming is not supported in vllm-proxy mode')
-                status, body, content_type = await asyncio.to_thread(
-                    state.proxy, '/v1/chat/completions', data, 'POST',
-                )
-                return JSONResponse(json.loads(body), status_code=status) if 'json' in content_type else PlainTextResponse(
-                    body.decode(errors='replace'), status_code=status, media_type=content_type)
-
             if payload.stream:
                 stream_queue = asyncio.Queue()
                 await state.enqueue(
@@ -1329,7 +1233,7 @@ def create_app(args):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--backend', choices=('ascend', 'vllm-proxy'), default=os.getenv('INFERENCE_BACKEND', 'ascend'))
+    parser.add_argument('--backend', choices=('ascend',), default=os.getenv('INFERENCE_BACKEND', 'ascend'))
     parser.add_argument('--model', default=os.getenv('MODEL_PATH', '/data/quant/model/base'))
     parser.add_argument('--adapter', default=os.getenv('LORA_PATH', '/data/quant/model/adapter'))
     parser.add_argument('--device', default=os.getenv('ASCEND_EVAL_DEVICE', 'npu:0'))
@@ -1363,11 +1267,7 @@ def parse_args(argv=None):
     parser.add_argument('--request-timeout', type=float, default=300.0)
     parser.add_argument('--media-root', type=Path, default=os.getenv('INFERENCE_MEDIA_ROOT', '/data/quant/data'),
                         help='Directory containing files available to POST /infer')
-    parser.add_argument('--top-p', type=float, default=1.0)
     parser.add_argument('--served-model-name', default=os.getenv('SERVED_MODEL_NAME', 'qwen3.5-9b-quant'))
-    parser.add_argument('--vllm-url', default=os.getenv('VLLM_URL', 'http://127.0.0.1:8001'))
-    parser.add_argument('--vllm-api-key', default=os.getenv('VLLM_API_KEY'))
-    parser.add_argument('--vllm-timeout', type=float, default=300)
     parser.add_argument('--host', default=os.getenv('API_HOST', '0.0.0.0'))
     parser.add_argument('--port', type=int, default=int(os.getenv('API_PORT', '8000')))
     args = parser.parse_args(argv)

@@ -294,7 +294,7 @@ curl -fsS http://223.111.149.133:40012/v1/chat/completions \
 单条成功请求示例：
 
 ```json
-{"endpoint": "/infer/upload", "status": 200, "filename": "2.png", "prompt": "请描述图片中的主要物体和场景。", "total_seconds": 9.32, "ttft_seconds": 0.74, "output_tokens": 249, "avg_tps": 29.0, "batch_output_tokens": 249, "batch_tps": 27.1, "batch_seconds": 9.19, "concurrent": 4, "batch_size": 2}
+{"endpoint": "/infer/upload", "status": 200, "filename": "2.png", "prompt": "请描述图片中的主要物体和场景。", "total_seconds": 9.32, "ttft_seconds": 0.74, "output_tokens": 249, "avg_tps": 29.0, "concurrent": 4, "batch_size": 2}
 ```
 
 | 参数名 | 说明 |
@@ -309,7 +309,6 @@ curl -fsS http://223.111.149.133:40012/v1/chat/completions \
 | `avg_tps` | **单请求生成速度（tokens/秒）**：`output_tokens ÷ (总耗时 − 首 token 耗时)`，反映单个请求的流畅度 |
 | `concurrent` | 请求进入服务时系统内正在处理或排队的总并发请求数 |
 | `batch_size` | 本次 NPU 合并在一起并行推理的请求数量 |
-| `batch_output_tokens` / `batch_tps` / `batch_seconds` | 单条请求提前返回时刻的瞬时统计（批内开启早停提前返回时，完整整批真实吞吐请看紧随其后的 `batch_summary` 日志） |
 
 ### 7.2 整批汇总日志参数说明（`batch_summary`）
 

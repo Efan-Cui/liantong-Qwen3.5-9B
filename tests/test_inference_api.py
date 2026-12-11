@@ -57,11 +57,7 @@ class TestArgs:
     prep_workers = 4
     request_timeout = 10.0
     media_root = Path('/tmp')
-    top_p = 1.0
     served_model_name = 'test-model'
-    vllm_url = 'http://127.0.0.1:8001'
-    vllm_api_key = None
-    vllm_timeout = 2
 
 
 async def asgi_request(app, method: str, path: str, body: bytes = b'', headers: dict | None = None):
