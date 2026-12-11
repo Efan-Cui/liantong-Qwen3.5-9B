@@ -287,8 +287,48 @@ curl -fsS http://223.111.149.133:40012/v1/chat/completions \
 
 图片和视频请求会分开组成 batch。超过单批上限的请求会等待后续 batch。上述并发数是项目测试素材和当前模型参数下的实测值。
 
-服务进程的终端按事件输出北京时间。每次推理请求完成时显示上传文件名或服务器媒体路径、prompt、端到端耗时、首 token 延迟、输出 token 数、单请求 TPS、batch 总吞吐、并发数和 batch 大小；请求出错时显示错误。`/health` 和 `/metrics` 查询不写服务访问日志，无需运行单独的轮询脚本。
+服务进程的终端按事件输出北京时间，日志分为**单条请求日志**（每条请求返回时立即打印）和**整批汇总日志**（`event: "batch_summary"`，每批在 NPU 推理结束时打印）；请求出错时输出 HTTP 状态码与错误信息。`/health` 和 `/metrics` 查询不写服务访问日志。
 
-每条成功的推理请求单独输出本次数据，包括 `total`（从请求到回答完成的端到端秒数）、`ttft`（从请求到模型首个生成 token 的秒数）、`output_tokens`、`avg_tps`（本请求输出 token 数除以首 token 后的生成时间）、`batch_output_tokens`（同一 batch 所有请求的总输出 token 数）、`batch_tps`（该 batch 总输出 token 数除以 batch 处理时间）、`batch_seconds`、`concurrent`（请求进入时正在处理或排队的推理请求数）和 `batch_size`（本次模型 batch 中的请求数）。这些是单次请求及其所在 batch 的指标，不是历史累计值。错误请求输出对应 HTTP 状态和错误信息。
+### 7.1 单条请求日志参数说明
+
+单条成功请求示例：
+
+```json
+{"endpoint": "/infer/upload", "status": 200, "filename": "2.png", "prompt": "请描述图片中的主要物体和场景。", "total_seconds": 9.32, "ttft_seconds": 0.74, "output_tokens": 249, "avg_tps": 29.0, "batch_output_tokens": 249, "batch_tps": 27.1, "batch_seconds": 9.19, "concurrent": 4, "batch_size": 2}
+```
+
+| 参数名 | 说明 |
+|---|---|
+| `endpoint` | 调用的接口路径（`/infer/upload`、`/infer` 或 `/v1/chat/completions`） |
+| `status` | HTTP 响应状态码（`200` 表示成功） |
+| `filename` / `media_path` | 上传的文件名（`/infer/upload`）或服务器媒体文件路径（`/infer`） |
+| `prompt` | 本次传入的提示词 |
+| `total_seconds` | **端到端总耗时（秒）**：从收到 HTTP 请求（含排队、解码与推理）到返回结果的总时间 |
+| `ttft_seconds` | **首 token 延迟（秒）**：从收到请求到模型生成第 1 个 token 的时间（含排队、解码与 Prefill） |
+| `output_tokens` | 本请求生成的 token 数量（受 `max_tokens` 上限约束，默认最高 512） |
+| `avg_tps` | **单请求生成速度（tokens/秒）**：`output_tokens ÷ (总耗时 − 首 token 耗时)`，反映单个请求的流畅度 |
+| `concurrent` | 请求进入服务时系统内正在处理或排队的总并发请求数 |
+| `batch_size` | 本次 NPU 合并在一起并行推理的请求数量 |
+| `batch_output_tokens` / `batch_tps` / `batch_seconds` | 单条请求提前返回时刻的瞬时统计（批内开启早停提前返回时，完整整批真实吞吐请看紧随其后的 `batch_summary` 日志） |
+
+### 7.2 整批汇总日志参数说明（`batch_summary`）
+
+每个 batch 在 NPU 执行完毕后自动输出一行整批真实吞吐汇总，示例：
+
+```json
+{"event": "batch_summary", "media_type": "image_or_text", "batch_size": 2, "batch_output_tokens": 761, "batch_seconds": 17.57, "batch_tps": 43.3, "batch_qps": 0.11}
+```
+
+| 参数名 | 说明 |
+|---|---|
+| `event` | 固定为 `batch_summary`，用于区分单条请求日志 |
+| `media_type` | 该批次的媒体类型：`image_or_text`（图片/纯文本）或 `video`（视频） |
+| `batch_size` | 本批 NPU 同时并行处理的请求总数 |
+| `batch_output_tokens` | **整批总输出 token 数**：批内所有请求的 `output_tokens` 之和 |
+| `batch_seconds` | **整批 NPU 推理总耗时（秒）**：从本批进入 NPU 开始推理到整批结束的秒数 |
+| `batch_tps` | **整批真实 Token 吞吐量（tokens/秒）**：`batch_output_tokens ÷ batch_seconds` |
+| `batch_qps` | **整批真实请求吞吐量（请求/秒）**：`batch_size ÷ batch_seconds` |
+
+> 使用建议：评估**单个用户响应速度**看单条日志的 `total_seconds`、`ttft_seconds` 和 `avg_tps`；评估**NPU 并发总吞吐**直接看 `batch_summary` 的 `batch_tps` 和 `batch_qps`。
 
 `/metrics` 提供请求数、TTFT/E2E 延迟直方图（P50/P95）、生成 token 总数、排队/处理中请求数、batch 分布、NPU Graph 统计、OOM 自愈次数及后台采样的 NPU HBM/AICore/温度/功耗指标。可配合 `bash scripts/monitor_inference.sh --url http://127.0.0.1:1201 --pretty --alert-hbm-mb 27648` 进行结构化实时监控与阈值告警。
