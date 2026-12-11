@@ -55,19 +55,6 @@ bash scripts/serve_ascend.sh \
 
 启动后服务会自动加载量化权重与 LoRA 并执行约 2 秒的 `bs=1` NPU Graph 预热，完成后日志显示 Uvicorn 监听 `0.0.0.0:1201`。如需在 64 GiB 910B2 上模拟 30 GiB 显存墙压测，可额外添加 `--memory-limit-gb 30.0`；若在 64 GiB 卡上需要更大并发，可改为 `--memory-profile 64g`。保持启动进程运行，停止该进程会使 API 不可用。若要更换服务地址，需同时调整平台端口映射和 `--port`。
 
-检查服务状态：
-
-```bash
-curl http://127.0.0.1:1201/health
-curl http://223.111.149.133:40012/health
-```
-
-正常响应示例：
-
-```json
-{"status":"ok","backend":"ascend","memory_profile":"32g","queue_depth":0,"inflight":0,"uptime_seconds":120.0}
-```
-
 ## 3. 接口一：从调用方上传图片或视频
 
 调用方通过 multipart 上传本地文件，不需要先把文件复制到服务器。图片直接在内存中解码零落盘；视频暂存解码后自动删除临时文件。
