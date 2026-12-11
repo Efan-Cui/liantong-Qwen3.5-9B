@@ -3,6 +3,7 @@
 import argparse
 from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
 import re
 import subprocess
 import time
@@ -239,6 +240,11 @@ def main(argv=None):
     parser.add_argument('--interval', type=float, default=15)
     parser.add_argument('--timeout', type=float, default=5)
     parser.add_argument('--log-file')
+    parser.add_argument('--archive-dir', type=Path,
+                        default=Path('/data/quant/serve_data'),
+                        help='Daily archive root; writes <archive-dir>/YYYY-MM-DD/monitor.jsonl when --log-file is omitted')
+    parser.add_argument('--no-archive', action='store_true',
+                        help='Disable automatic daily monitor.jsonl archiving when --log-file is not set')
     parser.add_argument('--pretty', action='store_true', help='Print concise human-readable status lines to stdout')
     parser.add_argument('--include-raw', action='store_true', help='Include raw /metrics and npu-smi text in JSON output')
     parser.add_argument('--once', action='store_true', help='Collect one sample and exit')
@@ -262,6 +268,7 @@ def main(argv=None):
         'queue_depth': args.alert_queue_depth,
     }
     log = open(args.log_file, 'a', encoding='utf-8') if args.log_file else None
+    daily_archive_root = None if (args.log_file or args.no_archive) else args.archive_dir
     prev_summary = None
     prev_ts = None
     last_webhook_at = 0.0
@@ -333,6 +340,11 @@ def main(argv=None):
             if log:
                 log.write(line + '\n')
                 log.flush()
+            elif daily_archive_root is not None:
+                day_dir = daily_archive_root / record['timestamp'][:10]
+                day_dir.mkdir(parents=True, exist_ok=True)
+                with (day_dir / 'monitor.jsonl').open('a', encoding='utf-8') as daily_handle:
+                    daily_handle.write(line + '\n')
             if args.once:
                 return 0 if not any(a['level'] == 'critical' for a in alerts) else 2
             time.sleep(args.interval)

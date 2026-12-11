@@ -57,7 +57,7 @@ bash scripts/serve_ascend.sh \
 
 ## 3. 接口一：从调用方上传图片或视频
 
-调用方通过 multipart 上传本地文件，不需要先把文件复制到服务器。图片直接在内存中解码零落盘；视频暂存解码后自动删除临时文件。
+调用方通过 multipart 上传本地文件，不需要先把文件复制到服务器。默认开启按天归档（`--archive-dir /data/quant/serve_data`）：上传的图片/视频原件与问答日志会自动按北京时间分天归档保存（可加 `--no-archive` 关闭）。
 
 ### 请求
 
@@ -331,3 +331,16 @@ curl -fsS http://223.111.149.133:40012/v1/chat/completions \
 > 使用建议：评估**单个用户响应速度**看单条日志的 `total_seconds`、`ttft_seconds` 和 `avg_tps`；评估**NPU 并发总吞吐**直接看 `batch_summary` 的 `batch_tps` 和 `batch_qps`。
 
 `/metrics` 提供请求数、TTFT/E2E 延迟直方图（P50/P95）、生成 token 总数、排队/处理中请求数、batch 分布、NPU Graph 统计、OOM 自愈次数及后台采样的 NPU HBM/AICore/温度/功耗指标。可配合 `bash scripts/monitor_inference.sh --url http://127.0.0.1:1201 --pretty --alert-hbm-mb 27648` 进行结构化实时监控与阈值告警。
+
+### 7.3 问答日志、监控与上传媒体按天归档
+
+服务与监控脚本默认按北京时间（`YYYY-MM-DD`）自动归档至 `/data/quant/serve_data`（可通过 `--archive-dir` 修改或 `--no-archive` 关闭）：
+
+```text
+/data/quant/serve_data/
+└── YYYY-MM-DD/
+    ├── qa_log.jsonl         # 每次问答完整记录（时间、request_id、prompt、完整回答、耗时、吞吐、归档媒体路径）
+    ├── batch_summary.jsonl  # 每批 NPU 真实总吞吐汇总（batch_tps、batch_qps）
+    ├── monitor.jsonl        # monitor_inference.sh 按天写入的结构化监控与告警记录
+    └── media/               # 上传的图片与视频原件（HHMMSS_<request_id>_<文件名>，防重名覆盖）
+```

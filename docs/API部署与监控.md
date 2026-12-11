@@ -126,7 +126,7 @@ bash scripts/monitor_inference.sh \
   --pretty \
   --alert-hbm-mb 27648 \
   --alert-temp-c 80 \
-  --log-file outputs/inference-monitor.jsonl
+  --archive-dir /data/quant/serve_data
 ```
 
 单次巡检（适合 cron / 探活脚本，严重告警返回非零退出码）：
@@ -148,3 +148,11 @@ python scripts/benchmark_serve_32g.py \
   --output outputs/serve_bench_32g_optimized.json \
   --test-sse
 ```
+
+## 8. 问答日志、监控与上传媒体按天归档
+
+默认开启 `--archive-dir /data/quant/serve_data`（可用 `--no-archive` 关闭），自动按北京时间分天存储：
+- `/data/quant/serve_data/YYYY-MM-DD/qa_log.jsonl`：每条请求的完整问答内容、耗时、吞吐与媒体归档路径；
+- `/data/quant/serve_data/YYYY-MM-DD/batch_summary.jsonl`：每个 batch 的真实总吞吐汇总；
+- `/data/quant/serve_data/YYYY-MM-DD/media/`：上传的图片/视频原件（含 `chat/completions` base64 媒体），按 `HHMMSS_<request_id>_<文件名>` 命名防覆盖；
+- `/data/quant/serve_data/YYYY-MM-DD/monitor.jsonl`：`monitor_inference.sh` 未指定 `--log-file` 时自动按天写入的结构化监控与告警日志。

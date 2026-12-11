@@ -57,6 +57,8 @@ class TestArgs:
     prep_workers = 4
     request_timeout = 10.0
     media_root = Path('/tmp')
+    archive = False
+    archive_dir = None
     served_model_name = 'test-model'
 
 
@@ -137,16 +139,17 @@ async def run_with_lifespan(app, coro_fn):
 
 class NormalizeMessagesTests(unittest.TestCase):
     def test_accepts_text_message(self):
-        messages, video_kwargs = normalize_messages([{'role': 'user', 'content': 'Describe this.'}])
+        messages, video_kwargs, saved = normalize_messages([{'role': 'user', 'content': 'Describe this.'}])
         self.assertEqual(messages, [{'role': 'user', 'content': 'Describe this.'}])
         self.assertEqual(video_kwargs, {})
+        self.assertEqual(saved, [])
 
     def test_decodes_base64_image_data_url(self):
         image = Image.new('RGB', (2, 2), color='red')
         buffer = BytesIO()
         image.save(buffer, format='PNG')
         encoded = base64.b64encode(buffer.getvalue()).decode()
-        messages, _ = normalize_messages([{
+        messages, _, _ = normalize_messages([{
             'role': 'user',
             'content': [{'type': 'text', 'text': 'What is shown?'}, {
                 'type': 'image_url', 'image_url': {'url': f'data:image/png;base64,{encoded}'}}],
@@ -301,6 +304,81 @@ class ApiRoutesTests(unittest.TestCase):
 
         with patch.object(ServiceState, 'initialize', lambda s: setattr(s, 'ready', True)):
             asyncio.run(run_with_lifespan(create_app(args), scenario))
+
+    def test_daily_archiving_saves_media_and_qa_logs(self):
+        with TemporaryDirectory() as tmp:
+            args = TestArgs()
+            args.archive = True
+            args.archive_dir = Path(tmp)
+
+            def fake_generate(self_state, batch):
+                res_list = []
+                for item in batch:
+                    res = {
+                        'answer': '归档测试回答',
+                        'prompt_tokens': 4,
+                        'completion_tokens': 6,
+                        'finish_reason': 'stop',
+                        'first_token_seconds': 0.04,
+                        'end_to_end_seconds': 0.10,
+                        'average_tps': 60.0,
+                        'concurrent_at_arrival': 1,
+                        'batch_size': len(batch),
+                        'generation_seconds': 0.08,
+                    }
+                    sq = item.get('stream_queue')
+                    loop = item.get('loop')
+                    if sq is not None and loop is not None:
+                        loop.call_soon_threadsafe(sq.put_nowait, {'delta': '归档测试回答'})
+                        loop.call_soon_threadsafe(sq.put_nowait, {'done': True, 'finish_reason': 'stop', 'result': res})
+                    res_list.append(res)
+                return res_list
+
+            img = Image.new('RGB', (4, 4), color='blue')
+            buf = BytesIO()
+            img.save(buf, format='PNG')
+            png_bytes = buf.getvalue()
+            boundary = '----TestBoundary123'
+            multipart = (
+                f'--{boundary}\r\n'
+                'Content-Disposition: form-data; name="prompt"\r\n\r\n'
+                '这张图是什么\r\n'
+                f'--{boundary}\r\n'
+                'Content-Disposition: form-data; name="file"; filename="demo.png"\r\n'
+                'Content-Type: image/png\r\n\r\n'
+            ).encode('utf-8') + png_bytes + f'\r\n--{boundary}--\r\n'.encode('utf-8')
+
+            async def scenario(app):
+                st, _, body = await asgi_request(
+                    app, 'POST', '/infer/upload', body=multipart,
+                    headers={'Content-Type': f'multipart/form-data; boundary={boundary}'},
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(body.decode('utf-8'), '归档测试回答')
+
+                sse_payload = json.dumps({'messages': [{'role': 'user', 'content': '流式归档测试'}], 'stream': True}).encode()
+                st, _, _ = await asgi_request(
+                    app, 'POST', '/v1/chat/completions', body=sse_payload,
+                    headers={'Content-Type': 'application/json'},
+                )
+                self.assertEqual(st, 200)
+
+            with patch.object(ServiceState, 'initialize', lambda s: setattr(s, 'ready', True)), \
+                 patch.object(ServiceState, 'generate_batch', fake_generate):
+                asyncio.run(run_with_lifespan(create_app(args), scenario))
+
+            day_dirs = [p for p in Path(tmp).iterdir() if p.is_dir()]
+            self.assertEqual(len(day_dirs), 1)
+            day_dir = day_dirs[0]
+            media_files = list((day_dir / 'media').glob('*_demo.png'))
+            self.assertEqual(len(media_files), 1)
+            self.assertEqual(media_files[0].read_bytes(), png_bytes)
+            qa_lines = [json.loads(line) for line in (day_dir / 'qa_log.jsonl').read_text(encoding='utf-8').splitlines()]
+            self.assertEqual(len(qa_lines), 2)
+            self.assertEqual(qa_lines[0]['answer'], '归档测试回答')
+            self.assertEqual(qa_lines[0]['archived_media'], str(media_files[0]))
+            self.assertEqual(qa_lines[1]['prompt'], '流式归档测试')
+            self.assertTrue(qa_lines[1]['stream'])
 
 
 class MonitorParsingTests(unittest.TestCase):

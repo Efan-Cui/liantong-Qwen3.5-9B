@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 
 from fastapi import FastAPI, File, Form, HTTPException, Request as APIRequest, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
@@ -63,6 +64,86 @@ class BeijingFormatter(logging.Formatter):
         beijing = timezone(timedelta(hours=8), name='Beijing')
         local_time = datetime.fromtimestamp(record.created, beijing)
         return local_time.strftime(datefmt or '%Y-%m-%d %H:%M:%S')
+
+
+BEIJING_TZ = timezone(timedelta(hours=8), name='Beijing')
+
+
+def beijing_now() -> datetime:
+    return datetime.now(BEIJING_TZ)
+
+
+def sanitize_filename(name: str, fallback: str = 'upload') -> str:
+    base = Path(name or '').name
+    cleaned = re.sub(r'[^A-Za-z0-9._\-\u4e00-\u9fff]+', '_', base).strip('._')
+    return cleaned[:120] or fallback
+
+
+class DailyArchiver:
+    """Thread-safe daily archiver for QA logs, batch summaries, and uploaded media."""
+
+    def __init__(self, root_dir: Path | None):
+        self.root_dir = Path(root_dir) if root_dir else None
+        self._lock = threading.Lock()
+
+    @property
+    def enabled(self) -> bool:
+        return self.root_dir is not None
+
+    def _day_dir(self, now: datetime | None = None) -> Path:
+        dt = now or beijing_now()
+        day_dir = self.root_dir / dt.strftime('%Y-%m-%d')
+        day_dir.mkdir(parents=True, exist_ok=True)
+        return day_dir
+
+    def allocate_media_path(self, original_filename: str, suffix: str, request_id: str) -> Path:
+        now = beijing_now()
+        media_dir = self._day_dir(now) / 'media'
+        media_dir.mkdir(parents=True, exist_ok=True)
+        safe = sanitize_filename(original_filename, fallback=f'upload{suffix}')
+        if not safe.lower().endswith(suffix.lower()):
+            safe = f'{safe}{suffix}'
+        return media_dir / f'{now.strftime("%H%M%S")}_{request_id}_{safe}'
+
+    def save_media_bytes(self, data: bytes, original_filename: str, suffix: str, request_id: str) -> str | None:
+        if not self.enabled:
+            return None
+        try:
+            target = self.allocate_media_path(original_filename, suffix, request_id)
+            target.write_bytes(data)
+            return str(target)
+        except OSError as exc:
+            api_logger.warning('Failed to archive uploaded media %s: %s', original_filename, exc)
+            return None
+
+    def append_jsonl(self, filename: str, record: dict):
+        if not self.enabled:
+            return
+        try:
+            now = beijing_now()
+            payload = {'timestamp': now.isoformat(timespec='seconds'), **record}
+            line = json.dumps(payload, ensure_ascii=False) + '\n'
+            with self._lock:
+                target = self._day_dir(now) / filename
+                with target.open('a', encoding='utf-8') as handle:
+                    handle.write(line)
+        except OSError as exc:
+            api_logger.warning('Failed to append archive log %s: %s', filename, exc)
+
+
+def extract_prompt_text(messages: list[dict]) -> str:
+    parts = []
+    for msg in messages or []:
+        if msg.get('role') != 'user':
+            continue
+        content = msg.get('content', '')
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and item.get('type') == 'text':
+                    parts.append(str(item.get('text', '')))
+    return '\n'.join(p for p in parts if p)
 
 
 api_logger = logging.getLogger('inference_api')
@@ -225,9 +306,11 @@ def split_group_by_budget(group, max_items, max_batch_tokens, default_max_tokens
 
 
 def normalize_messages(messages, media_root: Path | None = None, video_max_frames: int = 32,
-                       video_max_side: int = 768):
+                       video_max_side: int = 768, archiver: DailyArchiver | None = None,
+                       request_id: str | None = None):
     normalized = []
     video_metadata = []
+    saved_media = []
     for message in messages:
         role = message.get('role')
         if role not in ('system', 'user', 'assistant'):
@@ -248,16 +331,24 @@ def normalize_messages(messages, media_root: Path | None = None, video_max_frame
                 if not isinstance(image_reference, dict):
                     raise ValueError('image_url must be an object containing url')
                 image_url = image_reference.get('url', '')
-                match = re.fullmatch(r'data:image/[a-zA-Z0-9.+-]+;base64,([A-Za-z0-9+/=]+)', image_url)
+                match = re.fullmatch(r'data:image/([a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)', image_url)
                 if not match:
                     raise ValueError('Images must use a base64 data URL')
-                if len(match.group(1)) > 24_000_000:
+                img_ext = match.group(1).lower().replace('jpeg', 'jpg')
+                b64_body = match.group(2)
+                if len(b64_body) > 24_000_000:
                     raise ValueError('Encoded image exceeds the 18 MB limit')
                 try:
-                    image_bytes = base64.b64decode(match.group(1), validate=True)
+                    image_bytes = base64.b64decode(b64_body, validate=True)
                 except ValueError as exc:
                     raise ValueError('Invalid base64 image data') from exc
                 image = load_image(BytesIO(image_bytes))
+                if archiver is not None and archiver.enabled:
+                    saved = archiver.save_media_bytes(
+                        image_bytes, f'chat_image.{img_ext}', f'.{img_ext}', request_id or uuid.uuid4().hex[:8],
+                    )
+                    if saved:
+                        saved_media.append(saved)
                 parts.append({'type': 'image', 'image': image})
             elif part_type == 'video_url':
                 video_reference = part.get('video_url')
@@ -268,18 +359,33 @@ def normalize_messages(messages, media_root: Path | None = None, video_max_frame
                     raise ValueError('video_url.url must not be empty')
                 from serve.video_input import load_video
 
-                match = re.fullmatch(r'data:video/[a-zA-Z0-9.+-]+;base64,([A-Za-z0-9+/=]+)', video_url)
+                match = re.fullmatch(r'data:video/([a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)', video_url)
                 if match:
-                    if len(match.group(1)) > 350_000_000:
+                    vid_ext = match.group(1).lower()
+                    b64_body = match.group(2)
+                    if len(b64_body) > 350_000_000:
                         raise ValueError('Encoded video exceeds the 256 MB limit')
                     try:
-                        video_bytes = base64.b64decode(match.group(1), validate=True)
+                        video_bytes = base64.b64decode(b64_body, validate=True)
                     except ValueError as exc:
                         raise ValueError('Invalid base64 video data') from exc
-                    with tempfile.TemporaryDirectory(prefix='.api-b64-video-') as tmpdir:
-                        tmp_file = Path(tmpdir) / 'upload.mp4'
-                        tmp_file.write_bytes(video_bytes)
-                        frames, meta = load_video(tmp_file, max_frames=video_max_frames, max_side=video_max_side)
+                    if archiver is not None and archiver.enabled:
+                        saved = archiver.save_media_bytes(
+                            video_bytes, f'chat_video.{vid_ext}', f'.{vid_ext}', request_id or uuid.uuid4().hex[:8],
+                        )
+                        if saved:
+                            saved_media.append(saved)
+                            frames, meta = load_video(Path(saved), max_frames=video_max_frames, max_side=video_max_side)
+                        else:
+                            with tempfile.TemporaryDirectory(prefix='.api-b64-video-') as tmpdir:
+                                tmp_file = Path(tmpdir) / f'upload.{vid_ext}'
+                                tmp_file.write_bytes(video_bytes)
+                                frames, meta = load_video(tmp_file, max_frames=video_max_frames, max_side=video_max_side)
+                    else:
+                        with tempfile.TemporaryDirectory(prefix='.api-b64-video-') as tmpdir:
+                            tmp_file = Path(tmpdir) / f'upload.{vid_ext}'
+                            tmp_file.write_bytes(video_bytes)
+                            frames, meta = load_video(tmp_file, max_frames=video_max_frames, max_side=video_max_side)
                 else:
                     if video_url.startswith(('http://', 'https://')):
                         raise ValueError('Remote video URLs are not supported; use a base64 data URL or server path')
@@ -288,6 +394,7 @@ def normalize_messages(messages, media_root: Path | None = None, video_max_frame
                     resolved = resolve_media_path(video_url, media_root)
                     if resolved.suffix.lower() not in VIDEO_EXTENSIONS:
                         raise ValueError('Unsupported video container format')
+                    saved_media.append(str(resolved))
                     frames, meta = load_video(resolved, max_frames=video_max_frames, max_side=video_max_side)
                 parts.append({'type': 'video', 'video': frames})
                 video_metadata.append(meta)
@@ -303,7 +410,7 @@ def normalize_messages(messages, media_root: Path | None = None, video_max_frame
             'video_metadata': video_metadata,
             'size': {'shortest_edge': 4096, 'longest_edge': 3_145_728},
         }
-    return normalized, video_kwargs
+    return normalized, video_kwargs, saved_media
 
 
 def is_oom_error(exc: BaseException) -> bool:
@@ -339,6 +446,9 @@ class ServiceState:
             max_workers=max(4, min(32, int(getattr(args, 'prep_workers', 16)))),
             thread_name_prefix='api-prep',
         )
+        archive_enabled = bool(getattr(args, 'archive', True))
+        archive_dir = getattr(args, 'archive_dir', None) if archive_enabled else None
+        self.archiver = DailyArchiver(archive_dir)
         self.npu_telemetry = {}
         self._telemetry_stop = threading.Event()
         self._telemetry_thread = None
@@ -486,10 +596,25 @@ class ServiceState:
             eos_list.append(self.processor.tokenizer.eos_token_id)
         return set(eos_list)
 
-    def prepare_media_payload(self, payload: MediaRequest, image_bytes: bytes | None = None):
+    def prepare_media_payload(self, payload: MediaRequest, image_bytes: bytes | None = None,
+                              uploaded_video_path: Path | None = None):
         video_kwargs = {}
         if image_bytes is not None:
             media = {'type': 'image', 'image': load_image(BytesIO(image_bytes))}
+        elif uploaded_video_path is not None:
+            from serve.video_input import load_video
+
+            frames, metadata = load_video(
+                uploaded_video_path,
+                max_frames=int(getattr(self.args, 'video_max_frames', 32)),
+                max_side=int(getattr(self.args, 'video_max_side', 768)),
+            )
+            media = {'type': 'video', 'video': frames}
+            video_kwargs = {
+                'do_sample_frames': False,
+                'video_metadata': [metadata],
+                'size': {'shortest_edge': 4096, 'longest_edge': 3_145_728},
+            }
         else:
             if (payload.image_path is None) == (payload.video_path is None):
                 raise ValueError('Provide exactly one of image_path or video_path')
@@ -516,16 +641,21 @@ class ServiceState:
         gen_payload = {'max_tokens': payload.max_tokens} if payload.max_tokens else {}
         return messages, video_kwargs, gen_payload
 
-    def encode_request_sync(self, kind, payload, image_bytes=None):
+    def encode_request_sync(self, kind, payload, image_bytes=None, uploaded_video_path=None, request_id=None):
         """Run media decoding + processor tokenization off the NPU thread so CPU overlaps with NPU."""
+        saved_media = []
         if kind == 'media':
-            messages, video_kwargs, gen_payload = self.prepare_media_payload(payload, image_bytes=image_bytes)
+            messages, video_kwargs, gen_payload = self.prepare_media_payload(
+                payload, image_bytes=image_bytes, uploaded_video_path=uploaded_video_path,
+            )
         else:
-            messages, video_kwargs = normalize_messages(
+            messages, video_kwargs, saved_media = normalize_messages(
                 payload['messages'],
                 media_root=self.args.media_root,
                 video_max_frames=int(getattr(self.args, 'video_max_frames', 32)),
                 video_max_side=int(getattr(self.args, 'video_max_side', 768)),
+                archiver=self.archiver,
+                request_id=request_id,
             )
             gen_payload = payload
         encoded = None
@@ -549,16 +679,18 @@ class ServiceState:
             'encoded': encoded,
             'prompt_tokens': prompt_tokens,
             'has_video': bool(video_kwargs),
+            'saved_media': saved_media,
         }
 
     async def enqueue(self, kind, payload, received_at=None, concurrent_at_arrival=1,
-                      image_bytes=None, stream_queue=None):
+                      image_bytes=None, uploaded_video_path=None, stream_queue=None, request_id=None):
         loop = asyncio.get_running_loop()
         with self.metrics_lock:
             self.prep_inflight += 1
         try:
             prepared = await loop.run_in_executor(
-                self.prep_executor, self.encode_request_sync, kind, payload, image_bytes,
+                self.prep_executor, self.encode_request_sync, kind, payload,
+                image_bytes, uploaded_video_path, request_id,
             )
         finally:
             with self.metrics_lock:
@@ -582,10 +714,13 @@ class ServiceState:
                 headers={'Retry-After': '2'},
             ) from exc
         if stream_queue is not None:
-            return future
+            return future, prepared.get('saved_media', [])
         timeout = float(getattr(self.args, 'request_timeout', 300.0) or 300.0)
         try:
-            return await asyncio.wait_for(future, timeout=timeout)
+            result = await asyncio.wait_for(future, timeout=timeout)
+            if prepared.get('saved_media'):
+                result = {**result, 'saved_media': prepared['saved_media']}
+            return result
         except asyncio.TimeoutError as exc:
             raise HTTPException(status_code=504, detail='Inference request timed out') from exc
 
@@ -875,6 +1010,7 @@ class ServiceState:
             'batch_qps': round(len(requests) / batch_seconds, 2),
         }
         api_logger.info('%s', json.dumps(batch_summary, ensure_ascii=False))
+        self.archiver.append_jsonl('batch_summary.jsonl', batch_summary)
         return answers
 
 
@@ -910,6 +1046,7 @@ def create_app(args):
             return await call_next(request)
         started = time.perf_counter()
         request.state.inference_received_at = started
+        request.state.request_id = uuid.uuid4().hex[:8]
         with state.metrics_lock:
             if state.inflight >= args.max_queue_size:
                 state.requests['429'] += 1
@@ -938,6 +1075,15 @@ def create_app(args):
                         'batch_size': result['batch_size'],
                     }
                     api_logger.info('%s', json.dumps(event, ensure_ascii=False))
+                    archive_record = {
+                        'request_id': getattr(request.state, 'request_id', None),
+                        **event,
+                        'answer': result.get('answer', ''),
+                    }
+                    saved_media = getattr(request.state, 'saved_media', None) or result.get('saved_media')
+                    if saved_media:
+                        archive_record['archived_media'] = saved_media
+                    state.archiver.append_jsonl('qa_log.jsonl', archive_record)
             elif status >= 400:
                 event = {
                     'endpoint': request.url.path,
@@ -946,6 +1092,10 @@ def create_app(args):
                     'total_seconds': round(time.perf_counter() - started, 2),
                 }
                 api_logger.error('%s', json.dumps(event, ensure_ascii=False))
+                state.archiver.append_jsonl('qa_log.jsonl', {
+                    'request_id': getattr(request.state, 'request_id', None),
+                    **event,
+                })
             return response
         except Exception:
             api_logger.exception('%s %s -> unhandled error', request.method, request.url.path)
@@ -1053,14 +1203,18 @@ def create_app(args):
         if payload.max_tokens and payload.max_tokens > args.max_new_tokens:
             raise HTTPException(status_code=400, detail=f'max_tokens cannot exceed {args.max_new_tokens}')
         model_name = data.get('model') or args.served_model_name
+        request_id = getattr(request.state, 'request_id', uuid.uuid4().hex[:8])
+        prompt_text = extract_prompt_text(payload.messages)
+        request.state.inference_context = {'prompt': prompt_text, 'stream': bool(payload.stream)}
         try:
             if payload.stream:
                 stream_queue = asyncio.Queue()
-                await state.enqueue(
+                _, saved_media = await state.enqueue(
                     'chat', data,
                     received_at=request.state.inference_received_at,
                     concurrent_at_arrival=state.inflight,
                     stream_queue=stream_queue,
+                    request_id=request_id,
                 )
                 completion_id = f'chatcmpl-{int(time.time() * 1000)}'
                 created = int(time.time())
@@ -1096,6 +1250,25 @@ def create_app(args):
                             }
                             yield f'data: {json.dumps(chunk, ensure_ascii=False)}\n\n'
                         if event.get('done'):
+                            res = event.get('result') or {}
+                            if res:
+                                log_event = {
+                                    'endpoint': '/v1/chat/completions',
+                                    'status': 200,
+                                    'prompt': prompt_text,
+                                    'stream': True,
+                                    'total_seconds': round(res.get('end_to_end_seconds', 0.0), 2),
+                                    'ttft_seconds': round(res.get('first_token_seconds', 0.0), 2),
+                                    'output_tokens': res.get('completion_tokens', 0),
+                                    'avg_tps': round(res.get('average_tps', 0.0), 1),
+                                    'concurrent': res.get('concurrent_at_arrival', 1),
+                                    'batch_size': res.get('batch_size', 1),
+                                }
+                                api_logger.info('%s', json.dumps(log_event, ensure_ascii=False))
+                                rec = {'request_id': request_id, **log_event, 'answer': res.get('answer', '')}
+                                if saved_media:
+                                    rec['archived_media'] = saved_media
+                                state.archiver.append_jsonl('qa_log.jsonl', rec)
                             final_chunk = {
                                 'id': completion_id,
                                 'object': 'chat.completion.chunk',
@@ -1117,6 +1290,7 @@ def create_app(args):
                 'chat', data,
                 received_at=request.state.inference_received_at,
                 concurrent_at_arrival=state.inflight,
+                request_id=request_id,
             )
             request.state.inference_result = result
             response = {
@@ -1176,6 +1350,7 @@ def create_app(args):
         if not (is_image or is_video):
             raise HTTPException(status_code=400, detail='Upload a JPG, PNG, WEBP, or MP4/MOV/MKV/AVI/WEBM file')
         limit = 256 * 1024 * 1024 if is_video else 18 * 1024 * 1024
+        request_id = getattr(request.state, 'request_id', uuid.uuid4().hex[:8])
         try:
             if is_image:
                 chunks = []
@@ -1185,12 +1360,46 @@ def create_app(args):
                     if total_bytes > limit:
                         raise HTTPException(status_code=413, detail='Uploaded file exceeds the size limit')
                     chunks.append(chunk)
+                raw_bytes = b''.join(chunks)
+                if state.archiver.enabled:
+                    saved_path = await asyncio.to_thread(
+                        state.archiver.save_media_bytes, raw_bytes, filename, suffix, request_id,
+                    )
+                    if saved_path:
+                        request.state.saved_media = saved_path
                 media_request = MediaRequest(prompt=prompt, image_path='memory-upload', max_tokens=max_tokens)
                 result = await state.enqueue(
                     'media', media_request,
                     received_at=request.state.inference_received_at,
                     concurrent_at_arrival=state.inflight,
-                    image_bytes=b''.join(chunks),
+                    image_bytes=raw_bytes,
+                    request_id=request_id,
+                )
+                request.state.inference_result = result
+                return result['answer']
+
+            if state.archiver.enabled:
+                # Stream video directly into the daily archive folder (zero extra copy).
+                archived_video = state.archiver.allocate_media_path(filename, suffix, request_id)
+                total_bytes = 0
+                try:
+                    with archived_video.open('wb') as destination:
+                        while chunk := await file.read(1024 * 1024):
+                            total_bytes += len(chunk)
+                            if total_bytes > limit:
+                                raise HTTPException(status_code=413, detail='Uploaded file exceeds the size limit')
+                            destination.write(chunk)
+                except BaseException:
+                    archived_video.unlink(missing_ok=True)
+                    raise
+                request.state.saved_media = str(archived_video)
+                media_request = MediaRequest(prompt=prompt, video_path=str(archived_video), max_tokens=max_tokens)
+                result = await state.enqueue(
+                    'media', media_request,
+                    received_at=request.state.inference_received_at,
+                    concurrent_at_arrival=state.inflight,
+                    uploaded_video_path=archived_video,
+                    request_id=request_id,
                 )
                 request.state.inference_result = result
                 return result['answer']
@@ -1214,6 +1423,8 @@ def create_app(args):
                     'media', media_request,
                     received_at=request.state.inference_received_at,
                     concurrent_at_arrival=state.inflight,
+                    uploaded_video_path=temporary_path,
+                    request_id=request_id,
                 )
                 request.state.inference_result = result
                 return result['answer']
@@ -1267,6 +1478,11 @@ def parse_args(argv=None):
     parser.add_argument('--request-timeout', type=float, default=300.0)
     parser.add_argument('--media-root', type=Path, default=os.getenv('INFERENCE_MEDIA_ROOT', '/data/quant/data'),
                         help='Directory containing files available to POST /infer')
+    parser.add_argument('--archive', action=argparse.BooleanOptionalAction, default=True,
+                        help='Archive daily QA logs, batch summaries, and uploaded media')
+    parser.add_argument('--archive-dir', type=Path,
+                        default=Path(os.getenv('INFERENCE_ARCHIVE_DIR', '/data/quant/serve_data')),
+                        help='Root directory for daily archived QA logs and uploaded media')
     parser.add_argument('--served-model-name', default=os.getenv('SERVED_MODEL_NAME', 'qwen3.5-9b-quant'))
     parser.add_argument('--host', default=os.getenv('API_HOST', '0.0.0.0'))
     parser.add_argument('--port', type=int, default=int(os.getenv('API_PORT', '8000')))
