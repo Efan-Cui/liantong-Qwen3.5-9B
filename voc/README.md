@@ -1,6 +1,6 @@
 # VOC2007 微调与测试
 
-在 qwen_lora_project 目录运行以下命令。代码复用原 tools/launch_training.py 和 test/test_lora.py，不修改原任务配置。环境沿用现有环境，无新增依赖；这里没有执行数据转换、训练或冒烟测试。
+在 qwen_lora_project 目录运行以下命令。代码复用原 tools/launch_training.py 和 evaluation/evaluate_lora.py，不修改原任务配置。环境沿用现有环境，无新增依赖；这里没有执行数据转换、训练或冒烟测试。
 
 ## 1. 转换原始 VOC 数据
 
@@ -79,7 +79,7 @@ adapter 可填写训练输出目录（自动找最新有效 checkpoint），或�
 ## 4. 仅重新计算指标
 
 ```bash
-python test/evaluate_predictions.py \
+python evaluation/evaluate_predictions.py \
   --run-dir "./voc/outputs/eval-voc-5epochs" \
   --project-root "./voc" \
   --max-dets 100

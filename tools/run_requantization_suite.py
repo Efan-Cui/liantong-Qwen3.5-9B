@@ -15,7 +15,7 @@ from evaluation_understanding import DOMAINS, TASKS, domain, load_samples
 from prepare_data5_calibration import CALIBRATION_SIZE, DATA_ROOT, DEFAULT_CALIBRATION, key, prepare, validate
 
 
-DATA = Path('/home/featurize/data')
+DATA = Path(os.getenv('QUANT_DATA_ROOT', '/data/quant'))
 BASE = DATA / 'fp_model/Qwen3.5-9B'
 ADAPTER = DATA / 'fp_model/checkpoint-18396'
 DEFAULT_OUTPUT = DATA / 'output/requant_checkpoint18396_data5'
@@ -102,9 +102,12 @@ class Suite:
         self.base_bytes = sum(path.stat().st_size for path in shards) + (ADAPTER / 'adapter_model.safetensors').stat().st_size
         code_paths = (SUITE_SCRIPT, 'tools/prepare_data5_calibration.py', 'tools/prepare_awq_calibration.py',
                       'tools/quantize_qwen35_awq.py', 'tools/evaluation_data.py', 'tools/data_selection.py',
-                      'tools/qwen35_config.py', 'test/test_lora.py', 'test/evaluate_predictions.py',
-                      'test/inference_protocol.py', 'tools/evaluation_understanding.py',
-                      'test/evaluation_report.py', 'test/understanding_metrics.py')
+                      'tools/qwen35_config.py', 'evaluation/evaluate_lora.py', 'evaluation/evaluate_predictions.py',
+                      'evaluation/inference_protocol.py', 'tools/evaluation_understanding.py',
+                      'evaluation/evaluation_report.py', 'evaluation/understanding_metrics.py')
+        code_paths += tuple(str(path.relative_to(PROJECT)) for path in sorted(
+            (PROJECT / 'quant_deploy').rglob('*.py')
+        ) if 'inference' not in path.parts and 'optimization' not in path.parts)
         identity = {'base': str(BASE), 'adapter': str(ADAPTER), 'adapter_sha256': self.adapter_sha256,
                     'base_sha256': {path.name: file_hash(path) for path in [BASE / 'config.json', *shards]},
                     'generation': GENERATION, 'max_dets': 100, 'calibration_sha256': self.calibration_sha256,
@@ -157,7 +160,7 @@ class Suite:
         if not metrics_path.exists():
             resume = ['--resume'] if run_path.exists() else []
             allow_relocated = ['--allow-base-model-path-change'] if adapter == ADAPTER else []
-            self.run(job, 'test/test_lora.py', [
+            self.run(job, 'evaluation/evaluate_lora.py', [
                 '--model', base, '--adapter', adapter, '--data-root', data_root, '--output-dir', result_dir,
                 '--task', task, '--domain', 'all', '--split', 'test', '--prompt-version', 'categories', '--limit', limit,
                 '--batch-size', 16, '--dtype', 'bfloat16', '--attention', 'sdpa', '--merge-lora',

@@ -15,7 +15,7 @@ import numpy as np
 from PIL import Image
 
 PROJECT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(PROJECT/'test'))
+sys.path.insert(0, str(PROJECT/'evaluation'))
 from evaluate_predictions import assess, iou
 from evaluation_data import load_samples, fingerprint
 

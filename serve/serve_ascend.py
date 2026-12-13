@@ -26,37 +26,14 @@ from pydantic import BaseModel, ConfigDict, Field
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
-sys.path.insert(0, str(PROJECT_ROOT / 'test'))
-sys.path.insert(0, str(PROJECT_ROOT / 'tools'))
 
+from quant_deploy.config import apply_memory_profile, parse_batch_buckets
+from quant_deploy.inference.engine import BatchEngine
+from quant_deploy.inference.media import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, load_image, media_messages
+from quant_deploy.inference.scheduler import generation_key, is_oom_error, split_group_by_budget
 from serve.monitor_inference import parse_npu_smi_output
 
-VIDEO_EXTENSIONS = ('.mp4', '.mov', '.mkv', '.avi', '.webm')
-IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.webp')
 HISTOGRAM_BUCKETS = (0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 40.0, 80.0, 160.0)
-
-MEMORY_PROFILES = {
-    '32g': {
-        'max_batch_size': 64,
-        'max_image_batch_size': 64,
-        'max_video_batch_size': 16,
-        'batch_buckets': '1,2,4,8,16,32,48,64',
-        'max_cached_graphs': 8,
-        'max_graph_cache_gb': 11.0,
-        'vision_chunk_tokens': 16384,
-        'max_batch_tokens': 65536,
-    },
-    '64g': {
-        'max_batch_size': 96,
-        'max_image_batch_size': 96,
-        'max_video_batch_size': 32,
-        'batch_buckets': '1,2,4,8,16,32,48,64,96',
-        'max_cached_graphs': 10,
-        'max_graph_cache_gb': 20.0,
-        'vision_chunk_tokens': 24576,
-        'max_batch_tokens': 98304,
-    },
-}
 
 
 class BeijingFormatter(logging.Formatter):
@@ -173,22 +150,6 @@ class MediaRequest(BaseModel):
     max_tokens: int | None = Field(default=None, ge=1)
 
 
-class FirstTokenRecorder:
-    """Record the first generated-token callback from Transformers generation."""
-
-    def __init__(self, callback):
-        self.callback = callback
-        self.put_count = 0
-
-    def put(self, value):
-        self.put_count += 1
-        if self.put_count == 2:
-            self.callback(time.perf_counter())
-
-    def end(self):
-        pass
-
-
 class LatencyHistogram:
     """Lightweight Prometheus histogram without external client dependencies."""
 
@@ -217,16 +178,6 @@ class LatencyHistogram:
         return lines
 
 
-def parse_batch_buckets(spec: str | tuple[int, ...] | list[int] | None) -> tuple[int, ...] | None:
-    if not spec:
-        return None
-    if isinstance(spec, (tuple, list)):
-        values = [int(v) for v in spec if int(v) > 0]
-    else:
-        values = [int(part.strip()) for part in str(spec).split(',') if part.strip()]
-    return tuple(sorted(set(v for v in values if v > 0))) or None
-
-
 def resolve_media_path(raw_path: str, media_root: Path) -> Path:
     root = media_root.resolve()
     candidate = Path(raw_path)
@@ -234,75 +185,6 @@ def resolve_media_path(raw_path: str, media_root: Path) -> Path:
     if not path.is_relative_to(root) or not path.is_file():
         raise ValueError('Media file must exist within the configured media directory')
     return path
-
-
-def load_image(source):
-    from PIL import Image
-
-    try:
-        with Image.open(source) as image:
-            if image.width * image.height > 40_000_000:
-                raise ValueError('Image exceeds the 40 megapixel limit')
-            return image.convert('RGB')
-    except (OSError, Image.DecompressionBombError) as exc:
-        raise ValueError('Cannot decode the image') from exc
-
-
-def generation_key(payload, default_max_tokens):
-    return (
-        int(payload.get('max_tokens') or default_max_tokens),
-        float(payload.get('temperature') or 0.0),
-        float(payload.get('top_p') or 1.0),
-    )
-
-
-def merge_inputs(features, pad_token_id):
-    import torch
-    from transformers import BatchFeature
-
-    if len(features) == 1:
-        return features[0]
-    max_length = max(feature['input_ids'].shape[1] for feature in features)
-    batch_size = len(features)
-    merged = {}
-    for key in set().union(*(feature.keys() for feature in features)):
-        values = [feature[key] for feature in features if key in feature]
-        if key in ('input_ids', 'attention_mask', 'mm_token_type_ids') and len(values) == batch_size:
-            fill = pad_token_id if key == 'input_ids' else 0
-            rows = []
-            for feature in features:
-                row = feature[key][0]
-                padding = max_length - row.shape[0]
-                rows.append(torch.nn.functional.pad(row, (padding, 0), value=fill))
-            merged[key] = torch.stack(rows)
-        elif all(torch.is_tensor(value) for value in values):
-            merged[key] = torch.stack(values) if values[0].ndim == 0 else torch.cat(values, dim=0)
-        elif len(values) == batch_size:
-            merged[key] = values
-    return BatchFeature(merged)
-
-
-def split_group_by_budget(group, max_items, max_batch_tokens, default_max_tokens):
-    """Split a homogeneous request group into memory-safe micro-batches."""
-    batches = []
-    current = []
-    current_max_prompt = 0
-    for item in group:
-        prompt_len = int(item.get('prompt_tokens', 0))
-        gen_limit = generation_key(item.get('payload') or {}, default_max_tokens)[0]
-        candidate_count = len(current) + 1
-        candidate_max_prompt = max(current_max_prompt, prompt_len)
-        estimated_tokens = candidate_count * (candidate_max_prompt + gen_limit)
-        if current and (candidate_count > max_items or (max_batch_tokens > 0 and estimated_tokens > max_batch_tokens)):
-            batches.append(current)
-            current = [item]
-            current_max_prompt = prompt_len
-        else:
-            current.append(item)
-            current_max_prompt = candidate_max_prompt
-    if current:
-        batches.append(current)
-    return batches
 
 
 def normalize_messages(messages, media_root: Path | None = None, video_max_frames: int = 32,
@@ -357,7 +239,7 @@ def normalize_messages(messages, media_root: Path | None = None, video_max_frame
                 video_url = str(video_reference.get('url', '')).strip()
                 if not video_url:
                     raise ValueError('video_url.url must not be empty')
-                from serve.video_input import load_video
+                from quant_deploy.inference.video import load_video
 
                 match = re.fullmatch(r'data:video/([a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)', video_url)
                 if match:
@@ -413,19 +295,9 @@ def normalize_messages(messages, media_root: Path | None = None, video_max_frame
     return normalized, video_kwargs, saved_media
 
 
-def is_oom_error(exc: BaseException) -> bool:
-    message = str(exc).lower()
-    return 'out of memory' in message or 'oom' in message or 'alloc failed' in message
-
-
-class ServiceState:
+class ServiceState(BatchEngine):
     def __init__(self, args):
-        self.args = args
-        self.backend = None
-        self.processor = None
-        self.decode_graphs = None
-        self.gdn_kernels = None
-        self.torch = None
+        super().__init__(args)
         self.start_time = time.time()
         self.metrics_lock = threading.Lock()
         self.requests = Counter()
@@ -492,152 +364,27 @@ class ServiceState:
         self.prep_executor.shutdown(wait=False)
 
     def initialize(self):
-        import torch
-        import torch_npu  # noqa: F401 - registers torch.npu backend
-        from transformers import AutoConfig, AutoProcessor, Qwen3_5ForConditionalGeneration
-
-        from qwen35_config import validate_model_config
-        from ascend_inference import load_npu_packed_model, install_ascend_vision_optimizations
-
-        torch.npu.set_device(self.args.device)
-        dev_idx = int(str(self.args.device).split(':')[-1]) if ':' in str(self.args.device) else 0
-        memory_limit_gb = getattr(self.args, 'memory_limit_gb', None)
-        if memory_limit_gb is not None and memory_limit_gb > 0 and hasattr(torch.npu, 'set_per_process_memory_fraction'):
-            total_gib = torch.npu.get_device_properties(dev_idx).total_memory / (1024 ** 3)
-            fraction = min(1.0, float(memory_limit_gb) / max(total_gib, 1e-6))
-            torch.npu.set_per_process_memory_fraction(fraction, dev_idx)
-            api_logger.info(
-                'Applied NPU memory cap: %.2f GiB (fraction=%.4f of %.2f GiB visible)',
-                memory_limit_gb, fraction, total_gib,
-            )
-
-        config = AutoConfig.from_pretrained(self.args.model)
-        validate_model_config(config.to_dict())
-        quantization = getattr(config, 'quantization_config', None)
-        if not isinstance(quantization, dict) or quantization.get('quant_method') != 'compressed-tensors':
-            raise ValueError('The native Ascend backend requires compressed-tensors model weights')
-        self.backend = load_npu_packed_model(
-            Qwen3_5ForConditionalGeneration,
-            self.args.model,
-            config,
-            device=self.args.device,
-            attention=self.args.attention,
-            adapter=Path(self.args.adapter) if self.args.adapter else None,
-        )
-        vision_chunk = int(getattr(self.args, 'vision_chunk_tokens', 8192) or 0)
-        install_ascend_vision_optimizations(self.backend, max_visual_tokens=vision_chunk)
-        if self.args.ascend_decode_graph:
-            from ascend_inference import AscendDecodeGraphs
-
-            buckets = parse_batch_buckets(getattr(self.args, 'batch_buckets', None))
-            max_cached = int(getattr(self.args, 'max_cached_graphs', 4))
-            max_cache_gb = float(getattr(self.args, 'max_graph_cache_gb', 5.5) or 0)
-            max_cache_bytes = int(max_cache_gb * (1024 ** 3)) if max_cache_gb > 0 else None
-            self.decode_graphs = AscendDecodeGraphs(
-                self.backend,
-                max_cached_graphs=max_cached,
-                tier1_gen_budget=max(512, int(self.args.max_new_tokens)),
-                batch_buckets=buckets,
-                max_cache_bytes=max_cache_bytes,
-            )
-            api_logger.info(
-                'AscendDecodeGraphs enabled: buckets=%s, max_cached=%d, cache_cap=%.1f GiB',
-                buckets, max_cached, max_cache_gb,
-            )
-        else:
-            self.decode_graphs = None
-        if self.args.ascend_gdn:
-            from ascend_inference import npu_gdn_kernels
-
-            self.gdn_kernels = lambda: npu_gdn_kernels(fast_recurrent=True)
-        else:
-            from contextlib import nullcontext
-
-            self.gdn_kernels = nullcontext
-        self.backend.eval()
-        self.backend.config.use_cache = True
-        self.backend.config.text_config.use_cache = True
-        self.processor = AutoProcessor.from_pretrained(self.args.model)
-        self.processor.tokenizer.padding_side = 'left'
-        if self.processor.tokenizer.pad_token_id is None:
-            self.processor.tokenizer.pad_token = self.processor.tokenizer.eos_token
-        self.processor.image_processor.size['shortest_edge'] = self.args.min_pixels
-        self.processor.image_processor.size['longest_edge'] = self.args.max_pixels
-        for key, value in [('min_pixels', self.args.min_pixels), ('max_pixels', self.args.max_pixels)]:
-            if hasattr(self.processor.image_processor, key):
-                setattr(self.processor.image_processor, key, value)
-        self.torch = torch
-
-        if getattr(self.args, 'warmup', False) and self.decode_graphs is not None:
-            self._warmup_engine()
-
+        super().initialize()
         self._start_telemetry_poller()
         self.ready = True
 
-    def _warmup_engine(self):
-        t0 = time.perf_counter()
-        try:
-            eos = self._get_eos_ids()
-            msg = [{'role': 'user', 'content': [{'type': 'text', 'text': 'hi'}]}]
-            encoded = self.processor.apply_chat_template(
-                msg, tokenize=True, add_generation_prompt=True,
-                return_dict=True, return_tensors='pt', enable_thinking=False,
-            ).to(self.args.device)
-            with self.torch.inference_mode(), self.gdn_kernels():
-                self.decode_graphs(encoded, 4, eos, self.processor.tokenizer.pad_token_id)
-            api_logger.info('Engine warmup (bs=1 decode graph) finished in %.2fs', time.perf_counter() - t0)
-        except Exception as exc:
-            api_logger.warning('Engine warmup skipped due to error: %s', exc)
-
-    def _get_eos_ids(self) -> set[int]:
-        eos = self.backend.generation_config.eos_token_id
-        eos_list = list(eos) if isinstance(eos, (list, tuple)) else ([eos] if eos is not None else [])
-        if self.processor.tokenizer.eos_token_id is not None:
-            eos_list.append(self.processor.tokenizer.eos_token_id)
-        return set(eos_list)
-
     def prepare_media_payload(self, payload: MediaRequest, image_bytes: bytes | None = None,
                               uploaded_video_path: Path | None = None):
-        video_kwargs = {}
-        if image_bytes is not None:
-            media = {'type': 'image', 'image': load_image(BytesIO(image_bytes))}
-        elif uploaded_video_path is not None:
-            from serve.video_input import load_video
-
-            frames, metadata = load_video(
-                uploaded_video_path,
-                max_frames=int(getattr(self.args, 'video_max_frames', 32)),
-                max_side=int(getattr(self.args, 'video_max_side', 768)),
-            )
-            media = {'type': 'video', 'video': frames}
-            video_kwargs = {
-                'do_sample_frames': False,
-                'video_metadata': [metadata],
-                'size': {'shortest_edge': 4096, 'longest_edge': 3_145_728},
-            }
-        else:
+        image = BytesIO(image_bytes) if image_bytes is not None else None
+        video = uploaded_video_path
+        if image is None and video is None:
             if (payload.image_path is None) == (payload.video_path is None):
                 raise ValueError('Provide exactly one of image_path or video_path')
             path = resolve_media_path(payload.image_path or payload.video_path, self.args.media_root)
             if payload.video_path is not None:
-                if path.suffix.lower() not in VIDEO_EXTENSIONS:
-                    raise ValueError('Unsupported video format; expected MP4/MOV/MKV/AVI/WEBM')
-                from serve.video_input import load_video
-
-                frames, metadata = load_video(
-                    path,
-                    max_frames=int(getattr(self.args, 'video_max_frames', 32)),
-                    max_side=int(getattr(self.args, 'video_max_side', 768)),
-                )
-                media = {'type': 'video', 'video': frames}
-                video_kwargs = {
-                    'do_sample_frames': False,
-                    'video_metadata': [metadata],
-                    'size': {'shortest_edge': 4096, 'longest_edge': 3_145_728},
-                }
+                video = path
             else:
-                media = {'type': 'image', 'image': load_image(path)}
-        messages = [{'role': 'user', 'content': [media, {'type': 'text', 'text': payload.prompt}]}]
+                image = path
+        messages, video_kwargs = media_messages(
+            payload.prompt, image=image, video=video,
+            max_frames=getattr(self.args, 'video_max_frames', 32),
+            max_side=getattr(self.args, 'video_max_side', 768),
+        )
         gen_payload = {'max_tokens': payload.max_tokens} if payload.max_tokens else {}
         return messages, video_kwargs, gen_payload
 
@@ -661,16 +408,7 @@ class ServiceState:
         encoded = None
         prompt_tokens = 0
         if self.processor is not None:
-            processor_kwargs = {'videos_kwargs': video_kwargs} if video_kwargs else {}
-            encoded = self.processor.apply_chat_template(
-                messages,
-                tokenize=True,
-                add_generation_prompt=True,
-                return_dict=True,
-                return_tensors='pt',
-                enable_thinking=False,
-                processor_kwargs=processor_kwargs,
-            )
+            encoded = self.encode(messages, video_kwargs)
             prompt_tokens = int(encoded['input_ids'].shape[1])
         return {
             'messages': messages,
@@ -818,178 +556,14 @@ class ServiceState:
             return left + right
 
     def generate_batch(self, requests):
-        generation_started = time.perf_counter()
-        first_token_times = []
-
-        def record_first_token(timestamp):
-            if not first_token_times:
-                first_token_times.append(timestamp)
-
-        generation_keys = {generation_key(request['payload'], self.args.max_new_tokens) for request in requests}
-        if len(generation_keys) != 1:
-            raise ValueError('A generation batch must use matching decoding parameters')
-        max_new_tokens, temperature, top_p = next(iter(generation_keys))
-        is_stream = any(req.get('stream_queue') is not None for req in requests)
-
         with self.metrics_lock:
             self.batch_count += 1
             self.batch_items += len(requests)
             self.batch_size_counts[len(requests)] += 1
 
-        encoded = []
-        for request in requests:
-            if request.get('encoded') is not None:
-                encoded.append(request['encoded'])
-            else:
-                processor_kwargs = {'videos_kwargs': request['video_kwargs']} if request['video_kwargs'] else {}
-                encoded.append(self.processor.apply_chat_template(
-                    request['messages'],
-                    tokenize=True,
-                    add_generation_prompt=True,
-                    return_dict=True,
-                    return_tensors='pt',
-                    enable_thinking=False,
-                    processor_kwargs=processor_kwargs,
-                ))
-
-        pad_id = self.processor.tokenizer.pad_token_id
-        inputs = merge_inputs(encoded, pad_id).to(self.args.device)
-        eos_set = self._get_eos_ids()
-        stop_ids = eos_set | {pad_id}
-        prompt_lengths = [int(inputs['attention_mask'][i].sum().item()) for i in range(len(requests))]
-
-        use_graph = (
-            self.decode_graphs is not None
-            and temperature == 0.0
-        )
-
-        # Track per-row incremental tokens for early non-streaming release and SSE streaming.
-        row_tokens = [[] for _ in requests]
-        row_emitted_text = ['' for _ in requests]
-        row_finished = [False for _ in requests]
-        row_completed_at = [None for _ in requests]
-        row_answers = [None for _ in requests]
-
-        def build_row_answer(index, token_list, finished_at):
-            finish_pos = next((pos for pos, tok in enumerate(token_list) if tok in stop_ids), None)
-            completion = token_list if finish_pos is None else token_list[:finish_pos + 1]
-            completion_tokens = len(completion)
-            finish_reason = 'length' if (finish_pos is None and completion_tokens >= max_new_tokens) else 'stop'
-            first_at = first_token_times[0] if first_token_times else finished_at
-            received_at = requests[index]['received_at']
-            end_to_end = max(0.0, finished_at - received_at)
-            ttft = max(0.0, first_at - received_at)
-            decode_seconds = max(finished_at - first_at, 1e-6)
-            return {
-                'answer': self.processor.decode(completion, skip_special_tokens=True),
-                'prompt_tokens': prompt_lengths[index],
-                'completion_tokens': completion_tokens,
-                'finish_reason': finish_reason,
-                'first_token_seconds': ttft,
-                'end_to_end_seconds': end_to_end,
-                'average_tps': completion_tokens / decode_seconds,
-                'concurrent_at_arrival': requests[index]['concurrent_at_arrival'],
-                'batch_size': len(requests),
-                'generation_seconds': max(0.0, finished_at - generation_started),
-            }
-
-        def on_step(step_token_rows, unfinished_flags, generated_count):
-            now = time.perf_counter()
-            for idx, (new_toks, alive) in enumerate(zip(step_token_rows, unfinished_flags)):
-                if row_finished[idx]:
-                    continue
-                for tok in new_toks:
-                    if tok in stop_ids:
-                        row_tokens[idx].append(tok)
-                        alive = False
-                        break
-                    row_tokens[idx].append(tok)
-                sq = requests[idx].get('stream_queue')
-                loop = requests[idx].get('loop')
-                if sq is not None and loop is not None:
-                    decoded_so_far = self.processor.decode(row_tokens[idx], skip_special_tokens=True)
-                    # Hold back incomplete UTF-8 replacement character until next token completes it.
-                    if decoded_so_far.endswith('\ufffd') and alive:
-                        decoded_so_far = decoded_so_far[:-1]
-                    delta = decoded_so_far[len(row_emitted_text[idx]):]
-                    if delta:
-                        row_emitted_text[idx] = decoded_so_far
-                        requests[idx]['_stream_started'] = True
-                        loop.call_soon_threadsafe(sq.put_nowait, {'delta': delta})
-                if not alive or len(row_tokens[idx]) >= max_new_tokens:
-                    row_finished[idx] = True
-                    row_completed_at[idx] = now
-                    ans = build_row_answer(idx, row_tokens[idx], now)
-                    row_answers[idx] = ans
-                    if sq is not None and loop is not None:
-                        final_text = ans['answer']
-                        tail = final_text[len(row_emitted_text[idx]):]
-                        if tail:
-                            row_emitted_text[idx] = final_text
-                            loop.call_soon_threadsafe(sq.put_nowait, {'delta': tail})
-                        loop.call_soon_threadsafe(
-                            sq.put_nowait,
-                            {'done': True, 'finish_reason': ans['finish_reason'], 'result': ans},
-                        )
-                    elif loop is not None:
-                        # Early-release completed short requests without waiting for longer rows in the batch.
-                        fut = requests[idx].get('future')
-                        if fut is not None and not fut.done():
-                            loop.call_soon_threadsafe(lambda f=fut, a=ans: (not f.done()) and f.set_result(a))
-
-        with self.torch.inference_mode(), self.gdn_kernels():
-            if use_graph:
-                output = self.decode_graphs(
-                    inputs,
-                    max_new_tokens,
-                    eos_set,
-                    pad_id,
-                    on_first_token=record_first_token,
-                    on_step=on_step,
-                    force_step_one=is_stream,
-                )
-            else:
-                generation = {
-                    'max_new_tokens': max_new_tokens,
-                    'do_sample': temperature > 0.0,
-                    'use_cache': True,
-                    'pad_token_id': pad_id,
-                    'eos_token_id': sorted(eos_set),
-                }
-                if temperature > 0.0:
-                    generation['temperature'] = temperature
-                    generation['top_p'] = top_p
-                output = self.backend.generate(
-                    **inputs,
-                    streamer=FirstTokenRecorder(record_first_token),
-                    **generation,
-                )
-
-        completed_at = time.perf_counter()
-        if not first_token_times:
-            first_token_times.append(completed_at)
-        new_tokens = output[:, inputs['input_ids'].shape[1]:]
-
-        answers = []
-        for idx, token_row in enumerate(new_tokens.tolist()):
-            if row_answers[idx] is not None:
-                ans = row_answers[idx]
-            else:
-                ans = build_row_answer(idx, token_row, row_completed_at[idx] or completed_at)
-                sq = requests[idx].get('stream_queue')
-                loop = requests[idx].get('loop')
-                if sq is not None and loop is not None and not row_finished[idx]:
-                    tail = ans['answer'][len(row_emitted_text[idx]):]
-                    if tail:
-                        loop.call_soon_threadsafe(sq.put_nowait, {'delta': tail})
-                    loop.call_soon_threadsafe(
-                        sq.put_nowait,
-                        {'done': True, 'finish_reason': ans['finish_reason'], 'result': ans},
-                    )
-            answers.append(ans)
-
+        answers = super().generate_batch(requests)
         batch_output_tokens = sum(answer['completion_tokens'] for answer in answers)
-        batch_seconds = max(completed_at - generation_started, 1e-6)
+        batch_seconds = answers[0]['batch_seconds']
         batch_tps = batch_output_tokens / batch_seconds
         with self.metrics_lock:
             self.tokens_generated_total += batch_output_tokens
@@ -998,7 +572,6 @@ class ServiceState:
                 self.e2e_histogram.observe(answer['end_to_end_seconds'])
         for answer in answers:
             answer['batch_output_tokens'] = batch_output_tokens
-            answer['batch_seconds'] = batch_seconds
             answer['batch_tps'] = batch_tps
         batch_summary = {
             'event': 'batch_summary',
@@ -1488,10 +1061,7 @@ def parse_args(argv=None):
     parser.add_argument('--port', type=int, default=int(os.getenv('API_PORT', '8000')))
     args = parser.parse_args(argv)
 
-    profile = MEMORY_PROFILES[args.memory_profile]
-    for field, default_value in profile.items():
-        if getattr(args, field) is None:
-            setattr(args, field, default_value)
+    apply_memory_profile(args)
 
     if (args.max_new_tokens < 1 or args.max_pixels < args.min_pixels or args.max_batch_size < 1
             or args.max_image_batch_size < 1 or args.max_video_batch_size < 1

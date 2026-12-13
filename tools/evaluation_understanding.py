@@ -2,33 +2,10 @@
 import json
 from pathlib import Path
 from PIL import Image
-from evaluation_data import PROJECT, read_jsonl, load_samples as load_legacy_samples, user_messages as legacy_user_messages
+from evaluation_data import PROJECT, read_jsonl, load_samples as load_legacy_samples
 from data_selection import load_catalog
 
-TASKS = ('detection', 'classification', 'understanding')
-DOMAINS = ('general', 'specialized')
-
-
-def domain(source):
-    return 'general' if source.startswith('General_') else 'specialized'
-
-
-def user_messages(sample, root, data_root=None):
-    """Only the question goes into generation. Never include the target answer."""
-    if sample['task'] != 'understanding':
-        return legacy_user_messages(sample, root, data_root)
-    parts = sample['prompt'].split('<image>')
-    images = sample.get('images', [sample['image']])
-    if len(parts) != len(images)+1:
-        raise ValueError(f'Image token count differs from image count: {sample["image"]}')
-    content = []
-    data_root = Path(data_root) if data_root is not None else Path(root)/'data'
-    for i, part in enumerate(parts):
-        if part.strip():
-            content.append({'type': 'text', 'text': part.strip()})
-        if i < len(images):
-            content.append({'type': 'image', 'image': str((data_root/sample['task']/images[i]).resolve())})
-    return [{'role': 'user', 'content': content}]
+from quant_deploy.data import DOMAINS, TASKS, domain, user_messages
 
 
 def load_samples(root, tasks=('detection', 'classification'), split='test',
@@ -118,7 +95,7 @@ def load_samples(root, tasks=('detection', 'classification'), split='test',
         raise ValueError('Duplicate sample IDs')
     # Validate ground truth before model loading, never after hours of generation.
     import sys
-    sys.path.insert(0, str(PROJECT/'test'))
+    sys.path.insert(0, str(PROJECT/'evaluation'))
     from inference_protocol import strict_json, validate_answer
     for sample in result:
         if sample['task'] != 'understanding':

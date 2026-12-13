@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'test'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'evaluation'))
 from evaluate_predictions import assess, evaluate, match_counts
 from inference_protocol import parse_prediction
 from audit_detection_outputs import recover

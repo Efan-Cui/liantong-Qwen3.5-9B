@@ -107,7 +107,7 @@ run() {
     { read -r bs; read -r qa_bs; } < <(batch_args_for "$name")
     local start=$SECONDS
     printf 'START %s %s BATCH_SIZE=%s UNDERSTANDING_BATCH_SIZE=%s\n' "$(date -u +%FT%TZ)" "$name" "$bs" "$qa_bs"
-    python -B -u "$project/test/test_lora.py" "${common[@]}" \
+    python -B -u "$project/evaluation/evaluate_lora.py" "${common[@]}" \
         --batch-size "$bs" --understanding-batch-size "$qa_bs" "$@" --output-dir "$output/$name" \
         2>&1 | tee "$output/$name.log"
     local wall_seconds=$((SECONDS - start))

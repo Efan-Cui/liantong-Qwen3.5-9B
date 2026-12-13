@@ -5,6 +5,8 @@ outputs/
 .build_*/
 .history/
 .venv*/
+/quant/
+/qwen-infer/
 *.egg-info/
 *.orig
 /fusion_result.json

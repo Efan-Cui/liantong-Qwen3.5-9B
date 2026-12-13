@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qwen-quant-deploy"
+version = "0.1.0"
+description = "Qwen3.5 mixed INT4/INT8 quantization and native Ascend inference"
+requires-python = ">=3.11"
+readme = "quant_deploy/README.md"
+
+[tool.setuptools.packages.find]
+include = ["quant_deploy", "quant_deploy.*"]

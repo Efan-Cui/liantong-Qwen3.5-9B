@@ -3,8 +3,8 @@ from pathlib import Path
 import sys
 
 VOC = Path(__file__).resolve().parent
-sys.path.insert(0, str(VOC.parent/'test'))
-from test_lora import main
+sys.path.insert(0, str(VOC.parent/'evaluation'))
+from evaluate_lora import main
 
 if __name__ == '__main__':
     sys.argv[1:1] = ['--project-root', str(VOC), '--data-root', str(VOC/'data'),

@@ -137,7 +137,7 @@ python tools/launch_training.py \
 下例checkpoint-500仅为路径示例，替换为实际保存的checkpoint；测试无需重复指定层数。
 
 ```bash
-python test/test_lora.py \
+python evaluation/evaluate_lora.py \
   --model "/home/featurize/work/liantong/Models/Qwen3.5-9B" \
   --adapter "outputs/qwen35-lora-langlast0-visionlast27-aligner-data_new_4-4ep-clas_det/checkpoint-18396" \
   --data-root "/home/featurize/data_new_3" \
@@ -159,7 +159,7 @@ python test/test_lora.py \
 ```
 
 ```bash
-python test/test_lora.py \
+python evaluation/evaluate_lora.py \
   --model "/home/featurize/work/liantong/Models/Qwen3.5-9B" \
   --adapter "outputs/qwen35-lora-langlast0-visionlast27-aligner-data_new_3-10ep/checkpoint-21840" \
   --data-root "/home/featurize/data_new_3" \
@@ -182,7 +182,7 @@ python test/test_lora.py \
 
 #分类
 ``` bash
-python test/test_lora.py \
+python evaluation/evaluate_lora.py \
   --model "/home/featurize/work/liantong/Models/Qwen3.5-9B" \
   --adapter "outputs/qwen35-lora-langlast0-visionlast13-aligner-data_new_3-8ep/checkpoint-17472" \
   --data-root "/home/featurize/data_new_3" \
@@ -205,7 +205,7 @@ python test/test_lora.py \
 
 #qwen
 ```bash
-python test/test_lora.py \
+python evaluation/evaluate_lora.py \
   --model "/home/featurize/work/liantong/Models/Qwen3.5-9B" \
   --base-only \
   --data-root "/home/featurize/data_new_3" \
@@ -227,7 +227,7 @@ python test/test_lora.py \
 
 bdd100k
 ```bash
-python test/test_lora.py \
+python evaluation/evaluate_lora.py \
   --model "/home/featurize/work/liantong/Models/Qwen3.5-9B" \
   --adapter "outputs/qwen35-lora-langlast0-visionlast27-aligner-data_new_3-10ep/checkpoint-21840" \
   --data-root "/home/featurize/data_pro" \

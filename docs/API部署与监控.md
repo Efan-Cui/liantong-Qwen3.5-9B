@@ -44,10 +44,10 @@ bash scripts/serve_ascend.sh --backend ascend \
 
 | 优化模块 | 关键机制 | 效果 |
 |---|---|---|
-| **无零分片融合 LoRA** | `test/ascend_inference.py` 消除 `block_diag` 50%–75% 零元素膨胀（MLP 走单次 `torch.bmm`，Attn/GDN 走紧凑分片乘） | 静态 HBM 由 7.19 GiB 降至 6.99 GiB，减少 Decode 带宽浪费 |
+| **无零分片融合 LoRA** | `quant_deploy/optimization/ascend_linear.py` 消除 `block_diag` 50%–75% 零元素膨胀（MLP 走单次 `torch.bmm`，Attn/GDN 走紧凑分片乘） | 静态 HBM 由 7.19 GiB 降至 6.99 GiB，减少 Decode 带宽浪费 |
 | **全场景分桶 NPU Graph** | 解除仅 `bs=1` 且仅图片限制；图片、视频、纯文本及任意并发均向上对齐离散桶走 `AscendDecodeGraphs` + FIA GQA | 单视频提速 **3.11×**，32 路并发 P50 提速 **3.28×** |
 | **Vision 单次同步 + 分块削峰** | 27 层 ViT 共享 1 次 `cu_seqlens` D2H 同步；超长多图/多视频自动按 `8192` patches 分块编码 | 避免大并发多图/视频打爆 32GB 显存 |
-| **跳帧视频解码 + 双缓冲流水线** | `serve/video_input.py` 启用多线程 + 关键帧 Seek 跳帧采样；`apply_chat_template` 前移至并发 CPU 线程池与 NPU 重叠 | 86s 720p MP4 解码 `4.38s → 1.21s`（**3.6×**） |
+| **跳帧视频解码 + 双缓冲流水线** | `quant_deploy/inference/video.py` 启用多线程 + 关键帧 Seek 跳帧采样；`apply_chat_template` 前移至并发 CPU 线程池与 NPU 重叠 | 86s 720p MP4 解码 `4.38s → 1.21s`（**3.6×**） |
 | **批内早停提前释放** | 同一 batch 内短回答命中 EOS 立即异步返回，无需等最长请求结束 | 16 路混排中 2-token 短问答 `29.10s → 3.20s`（**9.1×**） |
 | **32GB 预算封批 + OOM 自愈** | 按 `prompt_tokens + max_tokens` 动态封批；队列满返回 `429`；极端 OOM 自动清缓存并二分拆批重试 | 28.8 GiB 硬限墙下全套压测 **0 OOM**，峰值仅 **20.95 GiB** |
 

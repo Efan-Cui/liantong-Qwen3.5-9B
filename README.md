@@ -1,8 +1,14 @@
 # Qwen3.5 可选语言层与视觉层 LoRA
 
+首次安装请看[部署环境、依赖库与 GPU/NPU 配置说明](docs/部署环境与依赖库配置说明.md)。在 NVIDIA 量化机执行 `bash scripts/install_quant_cuda.sh`，在昇腾推理机执行 `bash scripts/install_ascend_cann9.sh`。已有量化权重时只需后者。
+
+部署前请参阅[模型部署配置与推理参数配置说明](docs/模型部署配置与推理参数配置说明.md)，其中列出了启动参数、显存档位、请求参数和生效检查方法。
+
+从校准数据准备到昇腾部署和性能评测，请参阅[模型量化、压缩与推理优化工具模块使用说明](docs/模型量化压缩与推理优化模块使用说明.md)。
+
 创建日期：2026-11-12。基于qwen_lora_project创建的独立代码版本，原项目不修改；未复制任何数据集、模型权重或output/outputs。详细命令见[COMMANDS_LORA.md](COMMANDS_LORA.md)。
 
-量化工具所需的 `llm-compressor` 固定源码版本随仓库一同提交，克隆后即可运行项目内量化脚本。
+[模型量化与部署优化模块](quant_deploy/README.md) 提供 `Quantizer` 和 `InferenceEngine` 两个 Python 入口，分别用于 CUDA 量化压缩和昇腾推理。量化所需的 `llm-compressor` 源码随仓库提供。
 
 ## 训练范围
 
@@ -37,40 +43,21 @@
 
 本地仅进行代码静态检查；没有模型、GPU训练、推理或冒烟测试。远程运行时会先打印LoRA范围；MS-SWIFT/PEFT应记录选中的适配模块。若远程模型实现更改了模块命名，需根据实际模型调整tools/lora_scope.py，不能忽略目标模块不匹配的错误。
 
-保留tools、test/tests及voc等原有代码工具。历史文档中的旧命令以本目录COMMANDS_LORA.md为当前层选择用法；它们并不意味着已复制对应数据或输出。
+`evaluation/` 存放模型评测程序和指标计算，`tests/` 存放自动化测试。训练入口为 `python tools/launch_training.py`，LoRA 评测入口为 `python evaluation/evaluate_lora.py`。4B 模型可追加 `--model Qwen/Qwen3.5-4B`。详细参数见 [LoRA 命令](COMMANDS_LORA.md)。
 
 ## 昇腾 910B2 量化推理
 
 Data5 三模式评测、虚拟环境配置及自动对比表见 [评测代码使用说明](docs/代码使用说明.md)。已有实验数据和指标口径见 [部署技术报告](docs/部署技术报告.md)。
 
-本机的 `/data/quant/model/base` 是 `compressed-tensors` 的混合 INT4/INT8 权重，配套适配器位于 `/data/quant/model/adapter`。在 CANN 9.2.1 和 `.venv-ascend-fp` 下，评测入口使用 `--ascend-packed` 调用昇腾权重量化矩阵乘，激活为 BF16。启动时重排 INT4 权重，词嵌入展开为 BF16，LoRA 在前向中叠加。`--ascend-gdn` 在单卡 BF16 下使用 CANN 的 Gated DeltaNet 算子，支持批量推理。
+本机的 `/data/quant/model/base` 是 `compressed-tensors` 的混合 INT4/INT8 权重，配套适配器位于 `/data/quant/model/adapter`。在 CANN 9.2.1 和 `qwen-infer` 下，评测入口使用 `--ascend-packed` 调用昇腾权重量化矩阵乘，激活为 BF16。启动时重排 INT4 权重，词嵌入展开为 BF16，LoRA 在前向中叠加。`--ascend-gdn` 在单卡 BF16 下使用 CANN 的 Gated DeltaNet 算子，支持批量推理。
 
 导出时，AWQ 的等价缩放已经折叠进相邻层权重，并同步调整配套 LoRA。GPTQ 生成的 `weight_scale` 随压缩权重传入 `npu_weight_quant_batchmatmul`，由同一个算子完成权重反量化和矩阵乘。INT4 投影使用分组 scale，INT8 投影使用逐输出通道 scale。
 
-对比两套优化后的路径时使用以下命令。脚本取 Data5 `test` 的前 10 条检测样本，两组都使用 BF16 激活，以 batch=10 运行并启用原生因果卷积和 NPU 解码图。FP 组在内存中合并 LoRA，并融合 MLP 的 gate/up 投影。量化组直接加载原 INT4/INT8 权重，使用原生权重量化矩阵乘和单 token Gated DeltaNet Triton 内核。脚本每组预热一批，然后计入图像预处理和生成时间，检查样本吞吐及输出 token 吞吐是否均提速超过 30%。在空闲的 NPU 上运行。
+使用统一入口评测 Data5。第二个参数表示每项任务的样本数，填 0 可运行全量评测。以下命令分别执行量化模型评测和三组模型对比。
 
 ```bash
-cd /data/quant/qwen_lora_layers_project_quant
-bash scripts/benchmark_ascend_optimized.sh
+bash scripts/evaluate_ascend.sh quant-opt 6
+bash scripts/evaluate_ascend.sh all 10
 ```
 
-```bash
-cd /data/quant/qwen_lora_layers_project_quant
-bash scripts/benchmark_ascend_quant.sh 6
-```
-
-脚本依次在相同的 Data5 测试样本上运行原 BF16、开启 Gated DeltaNet 优化的 BF16，以及混合量化模型。每个任务预热一批，速度包含图像预处理与生成，从预热后开始计时。`outputs/ascend-quant-benchmark-*/comparison.json` 中，`speedup_vs_bf16` 是相对原 FP 模型的吞吐倍率，`speedup_vs_bf16_fused` 是相对开启融合算子的 FP 模型的吞吐倍率。脚本用第二组 BF16 检查样本吞吐和输出 token 吞吐是否都超过 1.30 倍。
-
-单独评测量化模型时，可以使用以下命令。`--limit` 是每类任务的样本数，`0` 评测整个划分。
-
-```bash
-cd /data/quant/qwen_lora_layers_project_quant
-unset PYTHONPATH RANK WORLD_SIZE LOCAL_RANK
-source /usr/local/Ascend/cann/set_env.sh
-source .venv-ascend-fp/bin/activate
-HF_HUB_OFFLINE=1 OMP_NUM_THREADS=4 python -u test/test_lora.py \
-  --model /data/quant/model/base --adapter /data/quant/model/adapter \
-  --data-root /data/quant/data/data_new_5 --task all --split test \
-  --limit 6 --batch-size 1 --device npu:0 --dtype bfloat16 --attention sdpa \
-  --ascend-packed --ascend-gdn --execute
-```
+服务启动和实时监控见 [API 部署与监控](docs/API部署与监控.md)。运行自动化测试可执行 `python -m unittest discover -s tests`。

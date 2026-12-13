@@ -4,7 +4,7 @@ unset PYTHONPATH RANK WORLD_SIZE LOCAL_RANK ASCEND_TOOLKIT_HOME ASCEND_OPP_PATH 
 cann9_project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cann9_root=${CANN9_ROOT:-/data/Ascend/cann921}
 cann9_driver=${ASCEND_DRIVER_ROOT:-/usr/local/Ascend/driver}
-cann9_venv=${CANN9_VENV:-"$cann9_project/.venv-ascend-cann9"}
+cann9_venv=${CANN9_VENV:-"$cann9_project/qwen-infer"}
 cann9_toolkit_env=${CANN9_TOOLKIT_ENV:-"$cann9_root/cann-9.2.1/set_env.sh"}
 cann9_atb_env=${CANN9_ATB_ENV:-"$cann9_root/nnal/atb/set_env.sh"}
 for cann9_env in "$cann9_toolkit_env" "$cann9_atb_env" "$cann9_venv/bin/activate"; do

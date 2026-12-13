@@ -1,5 +1,7 @@
 # Qwen3.5 模型推理 API 接口及调用文档
 
+模型路径、环境变量、并发和生成参数的完整对照表见[模型部署配置与推理参数配置说明](模型部署配置与推理参数配置说明.md)。
+
 本文说明如何在昇腾服务器部署项目推理 API，以及如何通过 HTTP 上传本地图片/视频或引用服务器上的媒体文件进行推理。
 
 ## 1. 服务信息
@@ -23,7 +25,7 @@
 ### 2.1 环境要求
 
 - 昇腾 910B，已安装匹配的驱动、固件及 CANN 9.2.1 Toolkit、910B 算子包和 NNAL。
-- 项目虚拟环境 `.venv-ascend-cann9`。
+- 项目虚拟环境 `qwen-infer`。
 - 量化模型目录 `/data/quant/model/base`。
 - LoRA 目录 `/data/quant/model/adapter`。
 - 视频解码依赖 PyAV，已列入 `requirements-serve.txt`。

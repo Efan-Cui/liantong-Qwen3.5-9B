@@ -1,35 +1,20 @@
 """Read the existing Qwen JSONL files; no model/GPU dependency."""
 import hashlib
 import json
+import sys
 from pathlib import Path
 
 from PIL import Image
 from data_selection import selected_sources, load_catalog
 
 PROJECT = Path(__file__).resolve().parents[1]
-
-
-def read_jsonl(path):
-    with Path(path).open(encoding='utf-8-sig') as stream:
-        for number, line in enumerate(stream, 1):
-            if line.strip():
-                try:
-                    yield json.loads(line)
-                except ValueError as exc:
-                    raise ValueError(f'{path}:{number}: invalid JSON') from exc
+sys.path.insert(0, str(PROJECT))
+from quant_deploy.data import file_hash, read_jsonl, single_image_messages as user_messages
 
 
 def fingerprint(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
                                     separators=(',', ':')).encode()).hexdigest()
-
-
-def file_hash(path):
-    digest = hashlib.sha256()
-    with Path(path).open('rb') as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b''):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def load_samples(root, tasks=('detection', 'classification'), split='test',
@@ -76,16 +61,3 @@ def load_samples(root, tasks=('detection', 'classification'), split='test',
     if not result:
         raise ValueError('No evaluation samples selected')
     return result
-
-
-def user_messages(sample, root, data_root=None):
-    """Only the question goes into generation. Never include the target answer."""
-    before, after = sample['prompt'].split('<image>')
-    content = []
-    if before.strip():
-        content.append({'type': 'text', 'text': before.strip()})
-    data_root = Path(data_root) if data_root is not None else Path(root)/'data'
-    content.append({'type': 'image', 'image': str((data_root/sample['task']/sample['image']).resolve())})
-    if after.strip():
-        content.append({'type': 'text', 'text': after.strip()})
-    return [{'role': 'user', 'content': content}]

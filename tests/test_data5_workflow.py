@@ -8,8 +8,8 @@ import unittest
 from unittest.mock import patch
 
 PROJECT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(PROJECT / folder) for folder in ('tools', 'test')]
-import prepare_data5_calibration as calibration
+sys.path[:0] = [str(PROJECT / folder) for folder in ('tools', 'evaluation')]
+from quant_deploy.quantization import prepare as calibration
 from evaluation_report import evaluate
 from evaluation_understanding import user_messages
 from run_data5_qa_calibration import qa_subset
