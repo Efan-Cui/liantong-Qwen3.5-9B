@@ -1,10 +1,18 @@
 # Qwen3.5 可选语言层与视觉层 LoRA
 
-首次安装请看[部署环境、依赖库与 GPU/NPU 配置说明](docs/部署环境与依赖库配置说明.md)。在 NVIDIA 量化机执行 `bash scripts/install_quant_cuda.sh`，在昇腾推理机执行 `bash scripts/install_ascend_cann9.sh`。已有量化权重时只需后者。
+首次安装请看[昇腾 NPU 部署环境配置说明](docs/环境说明/部署环境与依赖库配置说明.md)和[NVIDIA GPU 量化环境配置说明](docs/环境说明/量化环境与依赖库配置说明.md)。在 NVIDIA 量化机执行 `bash scripts/install_quant_cuda.sh`，在昇腾推理机执行 `bash scripts/install_ascend_cann9.sh`。已有量化权重且只需部署时，执行昇腾安装脚本即可。
 
-部署前请参阅[模型部署配置与推理参数配置说明](docs/模型部署配置与推理参数配置说明.md)，其中列出了启动参数、显存档位、请求参数和生效检查方法。
+## 交付文档
 
-从校准数据准备到昇腾部署和性能评测，请参阅[模型量化、压缩与推理优化工具模块使用说明](docs/模型量化压缩与推理优化模块使用说明.md)。
+| 成果类别 | 交付项 | 文档 |
+|---|---|---|
+| 模型成果 | [量化压缩模型](docs/量化压缩模型/) | [量化技术报告](docs/量化压缩模型/量化技术报告.md) |
+| 模型成果 | [部署服务模型](docs/部署服务模型/) | [部署技术报告](docs/部署服务模型/部署技术报告.md) · [结果](docs/部署服务模型/结果.md) · [三千条子集测试](docs/部署服务模型/三千条子集测试.md) |
+| 工具/模块成果 | [模型量化与部署优化模块](docs/模型量化与部署优化模块/) | [模型量化与压缩模块使用说明](docs/模型量化与部署优化模块/模型量化与压缩模块使用说明.md) · [推理优化与部署模块使用说明](docs/模型量化与部署优化模块/推理优化与部署模块使用说明.md) |
+| 部署成果 | [推理服务接口](docs/推理服务接口/) | [模型推理API接口及调用文档](docs/推理服务接口/模型推理API接口及调用文档.md) |
+| 部署成果 | [配置文件](docs/配置文件/) | [模型部署配置与推理参数配置说明](docs/配置文件/模型部署配置与推理参数配置说明.md) |
+| 部署成果 | [运行脚本](docs/运行脚本/) | [API部署与监控](docs/运行脚本/API部署与监控.md) |
+| 部署成果 | [环境说明](docs/环境说明/) | [部署环境与依赖库配置说明](docs/环境说明/部署环境与依赖库配置说明.md) · [量化环境与依赖库配置说明](docs/环境说明/量化环境与依赖库配置说明.md) |
 
 创建日期：2026-11-12。基于qwen_lora_project创建的独立代码版本，原项目不修改；未复制任何数据集、模型权重或output/outputs。详细命令见[COMMANDS_LORA.md](COMMANDS_LORA.md)。
 
@@ -39,7 +47,7 @@
 
 ## 环境与验证范围
 
-沿用原项目environment.yml和requirements文件，不引入新运行依赖。训练入口要求兼容版本的MS-SWIFT、Transformers、PEFT，详见docs/ENVIRONMENT-nvidia.md。模块名称依据工作区保存的Qwen3.5模型实现编写。
+沿用原项目environment.yml和requirements文件，不引入新运行依赖。训练入口要求兼容版本的MS-SWIFT、Transformers、PEFT，详见[训练环境配置](environment.yml)。模块名称依据工作区保存的Qwen3.5模型实现编写。
 
 本地仅进行代码静态检查；没有模型、GPU训练、推理或冒烟测试。远程运行时会先打印LoRA范围；MS-SWIFT/PEFT应记录选中的适配模块。若远程模型实现更改了模块命名，需根据实际模型调整tools/lora_scope.py，不能忽略目标模块不匹配的错误。
 
@@ -47,7 +55,7 @@
 
 ## 昇腾 910B2 量化推理
 
-Data5 三模式评测、虚拟环境配置及自动对比表见 [评测代码使用说明](docs/代码使用说明.md)。已有实验数据和指标口径见 [部署技术报告](docs/部署技术报告.md)。
+Data5 三模式评测及结果对比见[离线评测与优化对照](docs/模型量化与部署优化模块/推理优化与部署模块使用说明.md#eval)。已有实验数据和指标口径见 [部署技术报告](docs/部署服务模型/部署技术报告.md)。
 
 本机的 `/data/quant/model/base` 是 `compressed-tensors` 的混合 INT4/INT8 权重，配套适配器位于 `/data/quant/model/adapter`。在 CANN 9.2.1 和 `qwen-infer` 下，评测入口使用 `--ascend-packed` 调用昇腾权重量化矩阵乘，激活为 BF16。启动时重排 INT4 权重，词嵌入展开为 BF16，LoRA 在前向中叠加。`--ascend-gdn` 在单卡 BF16 下使用 CANN 的 Gated DeltaNet 算子，支持批量推理。
 
@@ -60,4 +68,4 @@ bash scripts/evaluate_ascend.sh quant-opt 6
 bash scripts/evaluate_ascend.sh all 10
 ```
 
-服务启动和实时监控见 [API 部署与监控](docs/API部署与监控.md)。运行自动化测试可执行 `python -m unittest discover -s tests`。
+服务启动和实时监控见 [API 部署与监控](docs/运行脚本/API部署与监控.md)。运行自动化测试可执行 `python -m unittest discover -s tests`。

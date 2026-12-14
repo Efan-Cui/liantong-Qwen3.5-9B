@@ -1,12 +1,12 @@
 # Qwen3.5-9B 模型量化与部署优化模块
 
-完整的文件索引、参数表、压缩校验和优化对照实验见[模型量化、压缩与推理优化工具模块使用说明](../docs/模型量化压缩与推理优化模块使用说明.md)。
+重新量化请看[模型量化与压缩模块使用说明](../docs/模型量化与部署优化模块/模型量化与压缩模块使用说明.md)。本地推理、API 服务和性能评测请看[推理优化与部署模块使用说明](../docs/模型量化与部署优化模块/推理优化与部署模块使用说明.md)。
 
 `Quantizer` 用于在 NVIDIA CUDA 环境生成混合 INT4/INT8 基座和配套 FP16 LoRA。`InferenceEngine` 在昇腾上加载两者，支持本地图片、视频和文本。已有交付权重时可直接从昇腾推理开始。
 
 ## 昇腾推理
 
-在项目根目录按[部署环境说明](../docs/代码使用说明.md)准备 CANN 9.2.1、torch-npu 和 Python 3.11，然后执行以下命令。项目内脚本可直接使用源码，安装后也可在其他目录导入。若已取得 wheel 安装包，可将下面的 `python -m pip install .` 换成 `python -m pip install ./outputs/qwen_quant_deploy-0.1.0-py3-none-any.whl`。安装包仅含模块代码，硬件依赖按运行平台单独安装。
+在项目根目录按[部署环境说明](../docs/环境说明/部署环境与依赖库配置说明.md)准备 CANN 9.2.1、torch-npu 和 Python 3.11，然后执行以下命令。项目内脚本可直接使用源码，安装后也可在其他目录导入。若已取得 wheel 安装包，可将下面的 `python -m pip install .` 换成 `python -m pip install ./outputs/qwen_quant_deploy-0.1.0-py3-none-any.whl`。安装包仅含模块代码，硬件依赖按运行平台单独安装。
 
 ```bash
 source scripts/activate_ascend_cann9.sh
@@ -35,7 +35,7 @@ print(engine.infer(
 
 每次传入一个非空 `prompt`，可附带一张图片或一个视频。返回值为回答字符串。单次 `max_tokens` 取值从 1 到引擎的 `max_new_tokens`，默认上限 512。显存档位 `32g` 和 `64g` 控制分批及缓存参数。要限制 PyTorch 的 NPU 分配预算，可在创建引擎时传入 `memory_limit_gb=30`。
 
-同一个本地引擎串行执行生成。多用户并发请使用[推理 API](../docs/模型推理API接口及调用文档.md)，服务会按解码参数、媒体类型和 token 预算自动合批。
+同一个本地引擎串行执行生成。多用户并发请使用[推理 API](../docs/推理服务接口/模型推理API接口及调用文档.md)，服务会按解码参数、媒体类型和 token 预算自动合批。
 
 ```bash
 bash scripts/serve_ascend.sh --backend ascend --memory-profile 32g \
