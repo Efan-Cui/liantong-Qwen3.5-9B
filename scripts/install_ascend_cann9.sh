@@ -17,14 +17,14 @@ missing=()
 [[ -d "$ops" ]] || missing+=(910b-ops)
 [[ -r "$atb" ]] || missing+=(nnal)
 installer() { echo "$packages/Ascend-cann-${1}_9.2.1_linux-aarch64.run"; }
-for component in "${missing[@]}"; do
-    (( ! check_only )) || fail "缺少 CANN 9.2.1 组件 $component，请核对 CANN9_ROOT"
-    [[ -r $(installer "$component") ]] || fail "缺少安装包 $(installer "$component")"
-done
+if (( check_only && ${#missing[@]} )); then
+    fail "缺少 CANN 9.2.1 组件 ${missing[*]}，请核对 CANN9_ROOT 或执行安装命令"
+fi
 
 prepare_env
 if (( ! check_only )); then
     if (( ${#missing[@]} )); then
+        CANN9_INSTALLERS="$packages" bash scripts/download_cann921.sh "${missing[@]}"
         mkdir -p "$root"
         # 在子 shell 加载 Toolkit，避免 CANN 的 PYTHONPATH 影响 pip。
         (
