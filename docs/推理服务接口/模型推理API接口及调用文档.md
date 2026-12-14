@@ -118,23 +118,6 @@ curl.exe -fsS "http://223.111.149.133:40012/infer/upload" `
   -F "prompt=请描述图片中的主要物体和场景。"
 ```
 
-### Python 调用
-
-```python
-import requests
-
-api_url = "http://223.111.149.133:40012/infer/upload"
-with open("./video.mp4", "rb") as video:
-    response = requests.post(
-        api_url,
-        files={"file": ("video.mp4", video, "video/mp4")},
-        data={"prompt": "Describe what is happening in this video in detail."},
-        timeout=300,
-    )
-response.raise_for_status()
-print(response.text)
-```
-
 ### Linux：并发上传多个本地图片/视频
 
 每个 `curl` 命令末尾加 `&` 即可并行上传，最后用 `wait` 等待全部请求完成。将文件名和 prompt 改成实际内容，可继续添加上传命令。

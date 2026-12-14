@@ -51,23 +51,7 @@ bash scripts/serve_ascend.sh --backend ascend \
 | **批内早停提前释放** | 同一 batch 内短回答命中 EOS 立即异步返回，无需等最长请求结束 | 16 路混排中 2-token 短问答 `29.10s → 3.20s`（**9.1×**） |
 | **32GB 预算封批 + OOM 自愈** | 按 `prompt_tokens + max_tokens` 动态封批；队列满返回 `429`；极端 OOM 自动清缓存并二分拆批重试 | 28.8 GiB 硬限墙下全套压测 **0 OOM**，峰值仅 **20.95 GiB** |
 
-## 4. 30 GiB 硬限实测对比（910B2 锁定 30.0 GiB 显存墙）
-
-使用 `scripts/benchmark_serve_32g.py --high-load --test-sse` 在相同测试图片（Data5 `test`）与 86.3s 720p 视频（`N1cdUjctpG8.mp4`）上实测对比（基线存 `outputs/serve_bench_32g_baseline.json`，30 GiB 满血版存 `outputs/serve_bench_30g_highload.json`）：
-
-| 压测场景 | 优化前基线 | 优化后（30.0 GiB 硬限满血版） | 提升幅度 | 峰值 HBM / AICore（avg / peak） |
-|---|---|---|---|---|
-| 视频 CPU 解码（2,590 帧采 32 帧） | `4.383 s` | `1.438 s`（热态 `1.207 s`） | **3.05× ~ 3.63×** | CPU 侧 |
-| 单图串行 × 5 | `5.560 s` / `32.19 tok/s` | `5.548 s` / `32.26 tok/s` | 保持最优 | `13.95 GiB` / `55.2% / 58%` |
-| 单视频串行 × 3 | `42.730 s` / `10.06 tok/s` | **`13.968 s` / `29.71 tok/s`** | **耗时 −67.3%（3.06×）** | `13.95 GiB` / `51.0% / 62%` |
-| 16 路并发图片 | `28.220 s` / P50 `28.21 s` / `90.33 tok/s` | **`17.915 s` / P50 `9.10 s` / `163.77 tok/s`** | **P50 −67.7%（3.10×），吞吐 +81.3%** | `15.59 GiB` / `47.2% / 64%` |
-| 32 路并发图片 | `74.688 s` / P50 `74.68 s` / `74.66 tok/s` | **`32.943 s` / P50 `14.64 s` / `162.22 tok/s`** | **耗时 −55.9%，P50 −80.4%（5.10×），吞吐 +117.3%** | `19.75 GiB` / `49.1% / 68%` |
-| 64 路并发图片（新增极限档） | 未测（单批 64 易超时） | **`54.565 s` / P50 `26.93 s` / `186.64 tok/s`** | **64/64 全部成功，0 OOM** | `27.88 GiB` / `48.8% / 73%` |
-| 8 路并发视频 | `47.320 s` / `57.48 tok/s` | **`42.026 s` / `71.65 tok/s`** | **吞吐 +24.7%** | `21.17 GiB` / `41.2% / 65%` |
-| 16 路并发视频（新增极限档） | 未测 | **`54.150 s` / `111.80 tok/s`** | **16/16 全部成功，0 OOM（相对基线 8 路吞吐近 2×）** | **`29.33 GiB`** / `38.0% / 76%` |
-| 16 路长短混排（8 短图 + 4 长图 + 4 视频） | 总 `72.29 s`；短图 `29.10 s`；长图 `29.09 s`；视频 `72.29 s` | **总 `30.02 s`；短图 `2.12 s`；长图 `10.93 s`；视频 `28.60 s`** | **短图 −92.7%（13.7×），总耗时 −58.5%** | `20.66 GiB` / `48.3% / 64%` |
-
-## 5. API 调用
+## 4. API 调用
 
 ### 文件路径与上传接口（保持向后兼容）
 
@@ -106,7 +90,7 @@ curl -fsS http://127.0.0.1:1201/v1/chat/completions \
   }'
 ```
 
-## 6. 监控与告警
+## 5. 监控与告警
 
 ### Prometheus 指标（`GET /metrics`）
 
@@ -135,21 +119,7 @@ bash scripts/monitor_inference.sh \
 bash scripts/monitor_inference.sh --url http://127.0.0.1:1201 --once --pretty
 ```
 
-## 7. 自动化测试与压测复现
-
-```bash
-source scripts/activate_ascend_cann9.sh
-# 1. 无 NPU 单元测试（19 项，涵盖分桶、32GB 预算封批、OOM 拆批、429、SSE、监控解析与告警）
-python -m unittest tests.test_inference_api tests.test_output_parsing -v
-
-# 2. 32GB 硬限全场景压测
-python scripts/benchmark_serve_32g.py \
-  --url http://127.0.0.1:1201 \
-  --output outputs/serve_bench_32g_optimized.json \
-  --test-sse
-```
-
-## 8. 问答日志、监控与上传媒体按天归档
+## 6. 问答日志、监控与上传媒体按天归档
 
 默认开启 `--archive-dir /data/quant/serve_data`（可用 `--no-archive` 关闭），自动按北京时间分天存储：
 - `/data/quant/serve_data/YYYY-MM-DD/qa_log.jsonl`：每条请求的完整问答内容、耗时、吞吐与媒体归档路径；
